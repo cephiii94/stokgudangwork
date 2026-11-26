@@ -1,0 +1,17 @@
+{
+  "name": "STOK GUDANG | PPU",
+  "short_name": "Stok PPU",
+  "description": "Aplikasi monitoring stok gudang, alokasi canvasser, dan Stock Opname PPU",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#4a90e2",
+  "icons": [
+    {
+      "src": "/icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

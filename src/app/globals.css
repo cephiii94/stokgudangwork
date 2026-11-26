@@ -1,0 +1,47 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bg-page: #f0f7ff;
+  --bg-surface: #ffffff;
+  --bg-muted: #e8f1fc;
+  --text-primary: #1e3a8a;
+  --text-secondary: #475569;
+  --text-muted: #94a3b8;
+  --border-color: #dbe7f5;
+  --brand-primary: #4a90e2;
+  --brand-primary-dark: #357abd;
+}
+
+.dark {
+  --bg-page: #0f172a;
+  --bg-surface: #1e293b;
+  --bg-muted: #0f172a;
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #64748b;
+  --border-color: #334155;
+  --brand-primary: #60a5fa;
+  --brand-primary-dark: #3b82f6;
+}
+
+@layer base {
+  body {
+    background-color: var(--bg-page);
+    color: var(--text-primary);
+    font-family: var(--font-poppins), system-ui, -apple-system, sans-serif;
+    transition: background-color 0.2s ease, color 0.2s ease;
+  }
+}
+
+.surface-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: 14px;
+  box-shadow: 0 4px 18px rgba(15, 23, 42, 0.05);
+}
+
+.dark .surface-card {
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
+}
