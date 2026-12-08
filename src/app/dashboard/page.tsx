@@ -39,8 +39,14 @@ export default function DashboardPage() {
     items: SerialNumberItem[];
   }>({ open: false, productName: '', items: [] });
 
-  const gudangSummary = data?.gudangSummary ?? [];
-  const canvasserProducts = data?.canvasserProducts ?? [];
+  const gudangSummary = useMemo(
+    () => data?.gudangSummary ?? [],
+    [data?.gudangSummary]
+  );
+  const canvasserProducts = useMemo(
+    () => data?.canvasserProducts ?? [],
+    [data?.canvasserProducts]
+  );
 
   const kpi = useMemo(() => {
     const totalGudang = gudangSummary.reduce((sum, p) => sum + p.stok, 0);

@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getNeonAuth } from '@/lib/auth/server';
+import { getNeonAuth, hasAnyRegisteredProfile } from '@/lib/auth/server';
 
 export const dynamic = 'force-dynamic';
 
@@ -26,6 +26,23 @@ export async function GET(request: Request, context: RouteContext) {
 export async function POST(request: Request, context: RouteContext) {
   const auth = getNeonAuth();
   if (!auth) return notConfiguredResponse();
+
+  // Tutup pendaftaran publik jika sudah ada akun terdaftar (hanya Admin yang bisa membuat akun lewat /admin)
+  const resolvedParams = await context.params;
+  const joinedPath = (resolvedParams.path ?? []).join('/').toLowerCase();
+  if (joinedPath === 'sign-up/email') {
+    const hasUsers = await hasAnyRegisteredProfile();
+    if (hasUsers) {
+      return NextResponse.json(
+        {
+          message:
+            'Pendaftaran akun mandiri ditutup. Hubungi Admin PPU untuk dibuatkan username & password.',
+        },
+        { status: 403 }
+      );
+    }
+  }
+
   return auth.handler().POST(request, context);
 }
 

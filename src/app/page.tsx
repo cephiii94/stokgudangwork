@@ -38,8 +38,14 @@ export default function HomePage() {
     items: SerialNumberItem[];
   }>({ open: false, productName: '', items: [] });
 
-  const gudangSummary = data?.gudangSummary ?? [];
-  const canvasserProducts = data?.canvasserProducts ?? [];
+  const gudangSummary = useMemo(
+    () => data?.gudangSummary ?? [],
+    [data?.gudangSummary]
+  );
+  const canvasserProducts = useMemo(
+    () => data?.canvasserProducts ?? [],
+    [data?.canvasserProducts]
+  );
 
   const gudangCards = useMemo(() => {
     const filtered = gudangSummary.filter(

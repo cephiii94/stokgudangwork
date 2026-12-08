@@ -3,13 +3,14 @@
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   Lock,
-  Mail,
   ArrowRight,
   ShieldCheck,
   User,
   UserPlus,
+  AtSign,
 } from 'lucide-react';
 import { authClient } from '@/lib/auth/client';
 import { useToast } from '@/components/providers';
@@ -18,20 +19,23 @@ interface AuthStatusResponse {
   authConfigured: boolean;
   databaseConfigured: boolean;
   storageConfigured: boolean;
+  hasUsers?: boolean;
   user: { id: string; name: string; email: string } | null;
 }
 
 export default function LoginPage() {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const { showToast } = useToast();
 
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [statusLoading, setStatusLoading] = useState(true);
   const [authConfigured, setAuthConfigured] = useState(false);
+  const [allowInitialSignup, setAllowInitialSignup] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -40,6 +44,7 @@ export default function LoginPage() {
       .then((json) => {
         if (!active) return;
         setAuthConfigured(Boolean(json.authConfigured));
+        setAllowInitialSignup(json.hasUsers === false);
         if (json.user) {
           router.replace('/');
         }
@@ -66,31 +71,65 @@ export default function LoginPage() {
       return;
     }
 
+    const cleanIdentifier = identifier.trim();
+    if (!cleanIdentifier) {
+      showToast('Username atau email wajib diisi.', 'warning');
+      return;
+    }
+
     setLoading(true);
     try {
-      if (mode === 'register') {
+      if (mode === 'register' && allowInitialSignup) {
+        const registerEmail = cleanIdentifier.includes('@')
+          ? cleanIdentifier.toLowerCase()
+          : `${cleanIdentifier
+              .toLowerCase()
+              .replace(/\s+/g, '.')
+              .replace(/[^a-z0-9._-]/g, '')}@ppu.id`;
+
         const result = await authClient.signUp.email({
-          name: name.trim() || email.split('@')[0],
-          email: email.trim(),
+          name: name.trim() || cleanIdentifier,
+          email: registerEmail,
           password,
         });
         if (result.error) {
           throw new Error(result.error.message || 'Gagal mendaftarkan akun.');
         }
-        showToast('Akun berhasil dibuat & login!', 'success');
+        showToast('Akun Admin awal berhasil dibuat & login!', 'success');
       } else {
+        // Resolve username (misal: admin, army, fl-26116248) -> email untuk Neon Auth
+        let resolvedEmail = cleanIdentifier.toLowerCase();
+        if (!cleanIdentifier.includes('@')) {
+          const resolveRes = await fetch('/api/auth/resolve-username', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ identifier: cleanIdentifier }),
+          });
+          const resolveJson = (await resolveRes.json()) as {
+            email?: string;
+            error?: string;
+          };
+          if (!resolveRes.ok || !resolveJson.email) {
+            throw new Error(resolveJson.error || 'Username tidak valid.');
+          }
+          resolvedEmail = resolveJson.email;
+        }
+
         const result = await authClient.signIn.email({
-          email: email.trim(),
+          email: resolvedEmail,
           password,
         });
         if (result.error) {
-          throw new Error(result.error.message || 'Email atau password salah.');
+          throw new Error(
+            result.error.message || 'Username / email atau password salah.'
+          );
         }
         showToast('Login berhasil!', 'success');
       }
 
-      router.push('/');
-      router.refresh();
+      // Bersihkan seluruh cache React Query & muat ulang penuh agar user/role baru langsung aktif tanpa refresh manual
+      queryClient.clear();
+      window.location.assign('/');
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : 'Autentikasi gagal.',
@@ -103,7 +142,7 @@ export default function LoginPage() {
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-[var(--bg-page)] p-4">
-      <div className="surface-card w-full max-w-md p-7">
+      <div className="surface-card w-full max-w-md p-6 sm:p-7">
         <div className="mb-6 flex flex-col items-center text-center">
           <img
             src="/icon.png"
@@ -115,8 +154,8 @@ export default function LoginPage() {
           </h1>
           <p className="mt-1 text-xs text-[var(--text-secondary)]">
             {mode === 'login'
-              ? 'Masuk dengan akun Neon Auth (Admin / Canvasser)'
-              : 'Buat akun baru di Neon Auth'}
+              ? 'Masuk menggunakan Username atau Email (Admin / SPV / Canvasser)'
+              : 'Buat akun Admin pertama di sistem'}
           </p>
         </div>
 
@@ -139,33 +178,36 @@ export default function LoginPage() {
           </div>
         )}
 
-        <div className="mb-5 grid grid-cols-2 gap-1 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] p-1">
-          <button
-            type="button"
-            onClick={() => setMode('login')}
-            className={`rounded-lg py-2 text-xs font-semibold transition ${
-              mode === 'login'
-                ? 'bg-[var(--brand-primary)] text-white shadow-xs'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            Masuk
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode('register')}
-            className={`rounded-lg py-2 text-xs font-semibold transition ${
-              mode === 'register'
-                ? 'bg-[var(--brand-primary)] text-white shadow-xs'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            Daftar Akun
-          </button>
-        </div>
+        {/* Tab Daftar hanya tampil saat sistem belum punya 1 pun user (setup awal) */}
+        {allowInitialSignup && (
+          <div className="mb-5 grid grid-cols-2 gap-1 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] p-1">
+            <button
+              type="button"
+              onClick={() => setMode('login')}
+              className={`rounded-lg py-2 text-xs font-semibold transition ${
+                mode === 'login'
+                  ? 'bg-[var(--brand-primary)] text-white shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              Masuk
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('register')}
+              className={`rounded-lg py-2 text-xs font-semibold transition ${
+                mode === 'register'
+                  ? 'bg-[var(--brand-primary)] text-white shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              Setup Admin Awal
+            </button>
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
-          {mode === 'register' && (
+          {mode === 'register' && allowInitialSignup && (
             <div>
               <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                 Nama Lengkap
@@ -177,7 +219,7 @@ export default function LoginPage() {
                   required
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="Nama Admin / Canvasser"
+                  placeholder="Nama Admin PPU"
                   className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] py-2.5 pl-9 pr-3 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
                 />
               </div>
@@ -186,16 +228,18 @@ export default function LoginPage() {
 
           <div>
             <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-              Email
+              Username atau Email
             </label>
             <div className="relative">
-              <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
+              <AtSign className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
               <input
-                type="email"
+                type="text"
+                autoComplete="username"
+                autoCapitalize="none"
                 required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="admin@ppu.id"
+                value={identifier}
+                onChange={(e) => setIdentifier(e.target.value)}
+                placeholder="Contoh: admin, army, fl-26116248, atau email"
                 className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] py-2.5 pl-9 pr-3 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
               />
             </div>
@@ -209,6 +253,9 @@ export default function LoginPage() {
               <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
               <input
                 type="password"
+                autoComplete={
+                  mode === 'register' ? 'new-password' : 'current-password'
+                }
                 required
                 minLength={8}
                 value={password}
@@ -224,7 +271,7 @@ export default function LoginPage() {
             disabled={loading || statusLoading || !authConfigured}
             className="flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--brand-primary)] py-2.5 text-sm font-semibold text-white transition hover:bg-[var(--brand-primary-dark)] disabled:opacity-50"
           >
-            {mode === 'register' ? (
+            {mode === 'register' && allowInitialSignup ? (
               <UserPlus className="h-4 w-4" />
             ) : (
               <ShieldCheck className="h-4 w-4" />
@@ -232,11 +279,19 @@ export default function LoginPage() {
             <span>
               {loading
                 ? 'Memverifikasi...'
-                : mode === 'register'
-                ? 'Buat Akun'
+                : mode === 'register' && allowInitialSignup
+                ? 'Buat Akun Admin'
                 : 'Masuk'}
             </span>
           </button>
+
+          {!allowInitialSignup && authConfigured && (
+            <p className="pt-1 text-center text-[11px] text-[var(--text-muted)]">
+              Belum punya username &amp; password? Hubungi{' '}
+              <strong className="text-[var(--text-secondary)]">Admin PPU</strong>{' '}
+              untuk dibuatkan akun.
+            </p>
+          )}
         </form>
       </div>
     </div>

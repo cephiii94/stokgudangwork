@@ -64,8 +64,14 @@ export default function StockOpnamePage() {
     null
   );
 
-  const gudangSummary = stockData?.gudangSummary ?? [];
-  const canvasserProducts = stockData?.canvasserProducts ?? [];
+  const gudangSummary = useMemo(
+    () => stockData?.gudangSummary ?? [],
+    [stockData?.gudangSummary]
+  );
+  const canvasserProducts = useMemo(
+    () => stockData?.canvasserProducts ?? [],
+    [stockData?.canvasserProducts]
+  );
 
   const canvasserNames = useMemo(() => {
     return Array.from(new Set(canvasserProducts.map((p) => p.canvasser))).sort();

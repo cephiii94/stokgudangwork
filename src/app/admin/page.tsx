@@ -24,9 +24,11 @@ import {
   Eye,
   FolderOpen,
   RefreshCw,
+  UserCog,
 } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { AppShell } from '@/components/app-shell';
+import { AdminUsersTab } from '@/components/admin-users-tab';
 import { useToast } from '@/components/providers';
 import {
   useAdminExcelFiles,
@@ -55,7 +57,8 @@ type AdminTab =
   | 'gudang'
   | 'canvasser'
   | 'opname'
-  | 'logs';
+  | 'logs'
+  | 'users';
 
 const TAB_CONFIG: Array<{
   id: AdminTab;
@@ -64,6 +67,7 @@ const TAB_CONFIG: Array<{
 }> = [
   { id: 'logs', label: 'File Excel Root', icon: FolderOpen },
   { id: 'payment', label: 'Payment & Resi', icon: ReceiptText },
+  { id: 'users', label: 'Kelola User', icon: UserCog },
   { id: 'gudang', label: 'Stok Gudang', icon: Warehouse },
   { id: 'canvasser', label: 'SN Canvasser', icon: Users },
   { id: 'opname', label: 'Rekap SO', icon: ClipboardList },
@@ -203,6 +207,17 @@ export default function AdminDataPage() {
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [payments]);
+
+  const canvasserOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of payments) {
+      if (p.canvasserName) set.add(p.canvasserName);
+    }
+    for (const c of canvasserProducts) {
+      if (c.canvasser) set.add(c.canvasser);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [payments, canvasserProducts]);
 
   const filteredPayments = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -935,7 +950,7 @@ export default function AdminDataPage() {
       )}
 
       {/* Search & Filter Toolbar for Live Data Tables (Mobile-friendly stack, Desktop inline) */}
-      {activeTab !== 'logs' && (
+      {activeTab !== 'logs' && activeTab !== 'users' && (
         <div className="mb-4 flex flex-col gap-2.5 md:flex-row md:flex-wrap md:items-center md:justify-between md:gap-3">
           <div className="relative w-full md:max-w-md md:flex-1">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
@@ -2110,6 +2125,16 @@ export default function AdminDataPage() {
             </div>
           </section>
         </div>
+      )}
+      {/* ============================================================
+          TAB: KELOLA USER, ROLE & USERNAME
+         ============================================================ */}
+      {activeTab === 'users' && (
+        <AdminUsersTab
+          currentUserId={authStatus?.user?.id ?? null}
+          spvOptions={spvOptions}
+          canvasserOptions={canvasserOptions}
+        />
       )}
     </AppShell>
   );

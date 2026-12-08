@@ -125,11 +125,24 @@ export default function PaymentPage() {
     !authStatus?.authConfigured || authStatus?.user?.role === 'admin';
 
   const [filterDate, setFilterDate] = useState('');
-  const [filterSpv, setFilterSpv] = useState('All');
-  const [filterCanvasser, setFilterCanvasser] = useState('All');
+  const [selectedSpv, setFilterSpv] = useState<string | null>(null);
+  const [selectedCanvasser, setFilterCanvasser] = useState<string | null>(null);
   const [filterStatus, setFilterStatus] = useState('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [mobileExtraFilterOpen, setMobileExtraFilterOpen] = useState(false);
+
+  // Auto-terapkan filter SPV / Canvasser saat user SPV atau Canvasser login (derived state)
+  const filterSpv =
+    selectedSpv ??
+    (authStatus?.user?.role === 'supervisor' && authStatus.user.spvName
+      ? authStatus.user.spvName
+      : 'All');
+
+  const filterCanvasser =
+    selectedCanvasser ??
+    (authStatus?.user?.role === 'canvasser' && authStatus.user.canvasserName
+      ? authStatus.user.canvasserName
+      : 'All');
 
   // Ambil data per tanggal, lalu filter SPV/Canvasser/Status/Search secara instan di client
   // agar dropdown SPV & counter tab status mobile selalu akurat tanpa kedip loading
@@ -158,7 +171,6 @@ export default function PaymentPage() {
   const [transferDate, setTransferDate] = useState('');
   const [catatan, setCatatan] = useState('');
   const [resiFile, setResiFile] = useState<File | null>(null);
-  const [resiPreviewUrl, setResiPreviewUrl] = useState<string | null>(null);
   const [removeExistingResi, setRemoveExistingResi] = useState(false);
 
   // Quick Upload Resi Modal State (1-klik upload resi untuk baris dari Excel)
@@ -166,7 +178,6 @@ export default function PaymentPage() {
     null
   );
   const [quickResiFile, setQuickResiFile] = useState<File | null>(null);
-  const [quickResiPreview, setQuickResiPreview] = useState<string | null>(null);
   const [quickSenderName, setQuickSenderName] = useState('');
   const [quickTransferDate, setQuickTransferDate] = useState('');
   const [quickResiNote, setQuickResiNote] = useState('');
@@ -183,25 +194,25 @@ export default function PaymentPage() {
     storage: string;
   } | null>(null);
 
-  useEffect(() => {
-    if (!resiFile || !resiFile.type.startsWith('image/')) {
-      setResiPreviewUrl(null);
-      return;
-    }
-    const objectUrl = URL.createObjectURL(resiFile);
-    setResiPreviewUrl(objectUrl);
-    return () => URL.revokeObjectURL(objectUrl);
+  const resiPreviewUrl = useMemo(() => {
+    if (!resiFile || !resiFile.type.startsWith('image/')) return null;
+    return URL.createObjectURL(resiFile);
   }, [resiFile]);
 
   useEffect(() => {
-    if (!quickResiFile || !quickResiFile.type.startsWith('image/')) {
-      setQuickResiPreview(null);
-      return;
-    }
-    const objectUrl = URL.createObjectURL(quickResiFile);
-    setQuickResiPreview(objectUrl);
-    return () => URL.revokeObjectURL(objectUrl);
+    if (!resiPreviewUrl) return;
+    return () => URL.revokeObjectURL(resiPreviewUrl);
+  }, [resiPreviewUrl]);
+
+  const quickResiPreview = useMemo(() => {
+    if (!quickResiFile || !quickResiFile.type.startsWith('image/')) return null;
+    return URL.createObjectURL(quickResiFile);
   }, [quickResiFile]);
+
+  useEffect(() => {
+    if (!quickResiPreview) return;
+    return () => URL.revokeObjectURL(quickResiPreview);
+  }, [quickResiPreview]);
 
   const rawRecords = useMemo(
     () => paymentData?.records ?? [],

@@ -5,6 +5,7 @@ import { getNeonSql } from '@/lib/db/neon';
 type NeonAuthInstance = ReturnType<typeof createNeonAuth>;
 
 let cachedAuth: NeonAuthInstance | null = null;
+let profileSchemaPromise: Promise<void> | null = null;
 
 export function getNeonAuth(): NeonAuthInstance | null {
   if (!isNeonAuthConfigured()) return null;
@@ -21,12 +22,55 @@ export function getNeonAuth(): NeonAuthInstance | null {
   return cachedAuth;
 }
 
+export async function ensureProfilesSchema(): Promise<void> {
+  const sql = getNeonSql();
+  if (!sql) return;
+
+  if (!profileSchemaPromise) {
+    profileSchemaPromise = (async () => {
+      try {
+        await sql`
+          ALTER TABLE public.profiles
+            ADD COLUMN IF NOT EXISTS username TEXT,
+            ADD COLUMN IF NOT EXISTS spv_name TEXT
+        `;
+        await sql`
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_username_lower
+          ON public.profiles (LOWER(username))
+          WHERE username IS NOT NULL AND username <> ''
+        `;
+      } catch (err) {
+        profileSchemaPromise = null;
+        console.warn('[ensureProfilesSchema warning]', err);
+      }
+    })();
+  }
+
+  await profileSchemaPromise;
+}
+
 export interface AuthSessionUser {
   id: string;
+  username: string | null;
   email: string;
   name: string;
   role: 'admin' | 'supervisor' | 'canvasser';
+  spvName: string | null;
   canvasserName: string | null;
+}
+
+export function normalizeUsername(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '.')
+    .replace(/[^a-z0-9._-]/g, '')
+    .slice(0, 40);
+}
+
+export function usernameToInternalEmail(username: string): string {
+  const clean = normalizeUsername(username);
+  return `${clean}@ppu.id`;
 }
 
 function resolveDefaultRole(email: string): AuthSessionUser['role'] {
@@ -43,6 +87,52 @@ function resolveDefaultRole(email: string): AuthSessionUser['role'] {
     : 'canvasser';
 }
 
+export async function hasAnyRegisteredProfile(): Promise<boolean> {
+  const sql = getNeonSql();
+  if (!sql) return false;
+  try {
+    await ensureProfilesSchema();
+    const rows = (await sql`
+      SELECT COUNT(*)::int AS cnt FROM public.profiles
+    `) as Array<{ cnt: number }>;
+    return (rows[0]?.cnt ?? 0) > 0;
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveEmailByIdentifier(
+  identifier: string
+): Promise<string> {
+  const trimmed = identifier.trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('@')) return trimmed.toLowerCase();
+
+  const cleanUsername = normalizeUsername(trimmed);
+  if (!cleanUsername) return '';
+
+  const sql = getNeonSql();
+  if (sql) {
+    try {
+      await ensureProfilesSchema();
+      const rows = (await sql`
+        SELECT email
+        FROM public.profiles
+        WHERE LOWER(username) = ${cleanUsername}
+        LIMIT 1
+      `) as Array<{ email: string | null }>;
+
+      if (rows[0]?.email) {
+        return rows[0].email.trim().toLowerCase();
+      }
+    } catch (err) {
+      console.warn('[resolveEmailByIdentifier warning]', err);
+    }
+  }
+
+  return usernameToInternalEmail(cleanUsername);
+}
+
 export async function getServerSessionUser(): Promise<AuthSessionUser | null> {
   const auth = getNeonAuth();
   if (!auth) return null;
@@ -53,31 +143,40 @@ export async function getServerSessionUser(): Promise<AuthSessionUser | null> {
     if (!user?.id) return null;
 
     const email = user.email ?? '';
-    const displayName =
+    const fallbackName =
       user.name?.trim() || (email ? email.split('@')[0] : 'Admin');
 
     const defaultRole = resolveDefaultRole(email);
+    let username: string | null = null;
+    let displayName = fallbackName;
     let role: AuthSessionUser['role'] = defaultRole;
+    let spvName: string | null = null;
     let canvasserName: string | null = null;
 
     const sql = getNeonSql();
     if (sql) {
       try {
+        await ensureProfilesSchema();
         const rows = (await sql`
           INSERT INTO public.profiles (id, email, full_name, role)
-          VALUES (${user.id}, ${email || null}, ${displayName}, ${defaultRole}::user_role)
+          VALUES (${user.id}, ${email || null}, ${fallbackName}, ${defaultRole}::user_role)
           ON CONFLICT (id) DO UPDATE
             SET email = COALESCE(EXCLUDED.email, public.profiles.email),
                 updated_at = NOW()
-          RETURNING full_name, role, canvasser_name
+          RETURNING username, full_name, role, spv_name, canvasser_name
         `) as Array<{
+          username: string | null;
           full_name: string;
           role: AuthSessionUser['role'];
+          spv_name: string | null;
           canvasser_name: string | null;
         }>;
 
         if (rows[0]) {
+          username = rows[0].username ?? null;
+          displayName = rows[0].full_name || fallbackName;
           role = rows[0].role ?? defaultRole;
+          spvName = rows[0].spv_name ?? null;
           canvasserName = rows[0].canvasser_name ?? null;
         }
       } catch (err) {
@@ -93,9 +192,11 @@ export async function getServerSessionUser(): Promise<AuthSessionUser | null> {
 
     return {
       id: user.id,
+      username,
       email,
       name: displayName,
       role,
+      spvName,
       canvasserName,
     };
   } catch (err) {

@@ -2,7 +2,8 @@
 
 import React, { useMemo, useState } from 'react';
 import Link from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
+import { usePathname } from 'next/navigation';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   Home,
   PieChart,
@@ -19,7 +20,6 @@ import {
   MessageCircle,
   AlertTriangle,
   Wrench,
-  UploadCloud,
   ReceiptText,
   ShieldCheck,
 } from 'lucide-react';
@@ -60,13 +60,6 @@ const NAV_ITEMS = [
     icon: ShieldCheck,
     adminOnly: true,
   },
-  {
-    href: '/sync',
-    label: 'Sync Bridge',
-    shortLabel: 'Sync',
-    icon: UploadCloud,
-    adminOnly: true,
-  },
 ];
 
 interface AppShellProps {
@@ -77,7 +70,7 @@ interface AppShellProps {
 
 export function AppShell({ title, subtitle, children }: AppShellProps) {
   const pathname = usePathname();
-  const router = useRouter();
+  const queryClient = useQueryClient();
   const { theme, toggleTheme } = useTheme();
   const { data, isFetching, refetch } = useStockDataset();
   const { data: authStatus } = useAuthStatus();
@@ -119,8 +112,8 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
     } catch {
       // ignore if Neon Auth not configured
     }
-    router.push('/login');
-    router.refresh();
+    queryClient.clear();
+    window.location.assign('/login');
   };
 
   const sourceBadge =
@@ -189,6 +182,17 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
           >
             <Info className="h-4 w-4" />
           </button>
+          {data?.authConfigured && (
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="rounded-lg p-2 text-[var(--text-secondary)] hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950"
+              aria-label="Keluar"
+              title="Keluar"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
+          )}
         </div>
       </header>
 
@@ -257,9 +261,13 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
               <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
                 {authStatus?.user?.name || 'Admin PPU'}
               </p>
-              <p className="text-[11px] text-[var(--text-muted)]">
+              <p className="truncate text-[11px] text-[var(--text-muted)]">
                 {data?.authConfigured
-                  ? `Role: ${authStatus?.user?.role ?? 'user'}`
+                  ? `${
+                      authStatus?.user?.username
+                        ? `@${authStatus.user.username} • `
+                        : ''
+                    }${authStatus?.user?.role ?? 'user'}`
                   : 'Mode Bridge'}
               </p>
             </div>

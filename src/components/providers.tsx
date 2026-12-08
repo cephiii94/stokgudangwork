@@ -6,6 +6,7 @@ import React, {
   useContext,
   useEffect,
   useState,
+  useSyncExternalStore,
 } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { CheckCircle2, AlertTriangle, Info, XCircle, X } from 'lucide-react';
@@ -46,6 +47,34 @@ export function useToast() {
   return useContext(ToastContext);
 }
 
+function getPreferredTheme(): Theme {
+  if (typeof window === 'undefined') return 'light';
+  const saved = localStorage.getItem('theme');
+  if (saved === 'dark' || saved === 'light') return saved;
+  return window.matchMedia('(prefers-color-scheme: dark)').matches
+    ? 'dark'
+    : 'light';
+}
+
+const themeListeners = new Set<() => void>();
+
+function subscribeTheme(callback: () => void) {
+  themeListeners.add(callback);
+  const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+  const onChange = () => callback();
+  mediaQuery.addEventListener('change', onChange);
+  window.addEventListener('storage', onChange);
+  return () => {
+    themeListeners.delete(callback);
+    mediaQuery.removeEventListener('change', onChange);
+    window.removeEventListener('storage', onChange);
+  };
+}
+
+function getServerTheme(): Theme {
+  return 'light';
+}
+
 export function Providers({ children }: { children: React.ReactNode }) {
   const [queryClient] = useState(
     () =>
@@ -59,27 +88,22 @@ export function Providers({ children }: { children: React.ReactNode }) {
       })
   );
 
-  const [theme, setTheme] = useState<Theme>('light');
+  const theme = useSyncExternalStore(
+    subscribeTheme,
+    getPreferredTheme,
+    getServerTheme
+  );
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   useEffect(() => {
-    const saved = localStorage.getItem('theme') as Theme | null;
-    const preferred: Theme =
-      saved ||
-      (window.matchMedia('(prefers-color-scheme: dark)').matches
-        ? 'dark'
-        : 'light');
-    setTheme(preferred);
-    document.documentElement.classList.toggle('dark', preferred === 'dark');
-  }, []);
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+  }, [theme]);
 
   const toggleTheme = useCallback(() => {
-    setTheme((prev) => {
-      const next: Theme = prev === 'dark' ? 'light' : 'dark';
-      localStorage.setItem('theme', next);
-      document.documentElement.classList.toggle('dark', next === 'dark');
-      return next;
-    });
+    const next: Theme = getPreferredTheme() === 'dark' ? 'light' : 'dark';
+    localStorage.setItem('theme', next);
+    document.documentElement.classList.toggle('dark', next === 'dark');
+    themeListeners.forEach((listener) => listener());
   }, []);
 
   const showToast = useCallback((message: string, type: ToastType = 'info') => {

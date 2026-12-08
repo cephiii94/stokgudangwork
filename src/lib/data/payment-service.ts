@@ -10,7 +10,6 @@ import type {
 import { getNeonSql } from '@/lib/db/neon';
 import { isS3StorageConfigured } from '@/lib/db/config';
 import { deleteReceiptFromStorage } from '@/lib/storage/s3';
-import { formatIndonesianDate } from '@/lib/utils';
 
 const LOCAL_PAYMENT_PATH = path.join(
   process.cwd(),

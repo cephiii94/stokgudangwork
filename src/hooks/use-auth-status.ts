@@ -7,13 +7,28 @@ export interface AuthStatusResponse {
   authConfigured: boolean;
   databaseConfigured: boolean;
   storageConfigured: boolean;
+  hasUsers?: boolean;
   user: {
     id: string;
+    username: string | null;
     email: string;
     name: string;
     role: 'admin' | 'supervisor' | 'canvasser';
+    spvName: string | null;
     canvasserName: string | null;
   } | null;
+}
+
+export interface AdminUserItem {
+  id: string;
+  username: string;
+  email: string;
+  fullName: string;
+  role: 'admin' | 'supervisor' | 'canvasser';
+  spvName: string;
+  canvasserName: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export function useAuthStatus() {
@@ -24,7 +39,9 @@ export function useAuthStatus() {
       if (!res.ok) throw new Error('Gagal memeriksa status autentikasi');
       return (await res.json()) as AuthStatusResponse;
     },
-    staleTime: 60 * 1000,
+    staleTime: 0,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
   });
 }
 
@@ -81,6 +98,95 @@ export function useDeleteExcelFile() {
       queryClient.invalidateQueries({ queryKey: ['admin-excel-files'] });
       queryClient.invalidateQueries({ queryKey: ['payments'] });
       queryClient.invalidateQueries({ queryKey: ['admin-sync-logs'] });
+    },
+  });
+}
+
+export function useAdminUsers(enabled = true) {
+  return useQuery<{ users: AdminUserItem[]; databaseConfigured: boolean }>({
+    queryKey: ['admin-users'],
+    enabled,
+    queryFn: async () => {
+      const res = await fetch('/api/admin/users', { cache: 'no-store' });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json.error || 'Gagal memuat daftar user');
+      }
+      return json as { users: AdminUserItem[]; databaseConfigured: boolean };
+    },
+  });
+}
+
+export function useCreateAdminUser() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (payload: {
+      username: string;
+      fullName: string;
+      email?: string;
+      password: string;
+      role: 'admin' | 'supervisor' | 'canvasser';
+      spvName?: string;
+      canvasserName?: string;
+    }) => {
+      const res = await fetch('/api/admin/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Gagal membuat user');
+      return json as { ok: boolean; user: AdminUserItem; message: string };
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['admin-users'] });
+    },
+  });
+}
+
+export function useUpdateAdminUser() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (payload: {
+      id: string;
+      username?: string;
+      fullName?: string;
+      role: 'admin' | 'supervisor' | 'canvasser';
+      spvName?: string;
+      canvasserName?: string;
+    }) => {
+      const res = await fetch('/api/admin/users', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Gagal memperbarui user');
+      return json as { ok: boolean; user: AdminUserItem; message: string };
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['admin-users'] });
+      queryClient.invalidateQueries({ queryKey: ['auth-status'] });
+    },
+  });
+}
+
+export function useDeleteAdminUser() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (id: string) => {
+      const res = await fetch(
+        `/api/admin/users?id=${encodeURIComponent(id)}`,
+        {
+          method: 'DELETE',
+        }
+      );
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Gagal menghapus user');
+      return json as { ok: boolean; message: string };
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['admin-users'] });
     },
   });
 }

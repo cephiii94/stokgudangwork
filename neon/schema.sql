@@ -32,13 +32,19 @@ EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 -- Kolom id menggunakan TEXT agar kompatibel dengan ID user dari Neon Auth / Better Auth.
 CREATE TABLE IF NOT EXISTS public.profiles (
   id TEXT PRIMARY KEY,
+  username TEXT UNIQUE,            -- username login singkat (misal: admin, army, yusuf, fl-26116248)
   email TEXT UNIQUE,
   full_name TEXT NOT NULL,
   role user_role NOT NULL DEFAULT 'canvasser',
-  canvasser_name TEXT, -- isi nama canvasser jika role = 'canvasser'
+  spv_name TEXT,                   -- isi nama SPV jika role = 'supervisor' (auto-filter di /payment)
+  canvasser_name TEXT,             -- isi nama canvasser jika role = 'canvasser'
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_username_lower
+  ON public.profiles (LOWER(username))
+  WHERE username IS NOT NULL AND username <> '';
 
 -- 4. Master Products
 CREATE TABLE IF NOT EXISTS public.products (
