@@ -29,7 +29,7 @@ import {
 import { useQueryClient } from '@tanstack/react-query';
 import { AppShell } from '@/components/app-shell';
 import { AdminUsersTab } from '@/components/admin-users-tab';
-import { useToast } from '@/components/providers';
+import { useConfirm, useToast } from '@/components/providers';
 import {
   useAdminExcelFiles,
   useAdminSyncLogs,
@@ -106,6 +106,7 @@ function formatBytes(bytes: number): string {
 
 export default function AdminDataPage() {
   const { showToast } = useToast();
+  const confirm = useConfirm();
   const queryClient = useQueryClient();
 
   const { data: authStatus, isLoading: authLoading } = useAuthStatus();
@@ -343,9 +344,16 @@ export default function AdminDataPage() {
     if (!stagedPayload) return;
 
     if (syncMode === 'replace') {
-      const ok = window.confirm(
-        'Mode REPLACE akan mengganti data lama yang tidak ada di file Excel baru (file resi pada baris yang cocok tetap aman). Lanjutkan?'
-      );
+      const ok = await confirm({
+        title: 'Gunakan Mode REPLACE?',
+        description:
+          'Mode REPLACE akan mengganti data lama yang tidak tercantum di file Excel terbaru.',
+        details:
+          'Tenang, file resi yang sudah diupload pada baris transaksi yang cocok tetap aman dan tidak akan terhapus.',
+        confirmLabel: 'Ya, Timpa Data',
+        cancelLabel: 'Batal',
+        variant: 'warning',
+      });
       if (!ok) return;
     }
 
@@ -391,7 +399,15 @@ export default function AdminDataPage() {
   };
 
   const handleDeletePaymentRow = async (id: string, label: string) => {
-    const ok = window.confirm(`Hapus baris payment ${label}?`);
+    const ok = await confirm({
+      title: 'Hapus Baris Payment?',
+      description: `Baris payment "${label}" akan dihapus permanen dari daftar transaksi.`,
+      details:
+        'Jika transaksi ini sudah memiliki bukti resi, file resi terkait juga akan ikut dibersihkan.',
+      confirmLabel: 'Ya, Hapus',
+      cancelLabel: 'Batal',
+      variant: 'danger',
+    });
     if (!ok) return;
     try {
       await deletePaymentMutation.mutateAsync(id);
@@ -410,9 +426,15 @@ export default function AdminDataPage() {
     fileName: string,
     paymentsCount: number
   ) => {
-    const ok = window.confirm(
-      `Hapus file Excel "${fileName}" beserta seluruh ${paymentsCount} data payment di dalamnya?\n\nData dari file ini akan langsung hilang dari menu Payment & Admin.`
-    );
+    const ok = await confirm({
+      title: 'Hapus File Excel & Semua Datanya?',
+      description: `File "${fileName}" beserta seluruh ${paymentsCount} data payment di dalamnya akan dihapus permanen.`,
+      details:
+        'Data transaksi dan file resi yang berasal dari file Excel ini akan langsung hilang dari menu Payment & Admin.',
+      confirmLabel: 'Ya, Hapus Permanen',
+      cancelLabel: 'Batal',
+      variant: 'danger',
+    });
     if (!ok) return;
     try {
       const res = await deleteExcelFileMutation.mutateAsync(id);

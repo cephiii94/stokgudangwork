@@ -16,7 +16,7 @@ import {
   Save,
 } from 'lucide-react';
 import { Modal } from '@/components/ui/modal';
-import { useToast } from '@/components/providers';
+import { useConfirm, useToast } from '@/components/providers';
 import {
   useAdminUsers,
   useCreateAdminUser,
@@ -59,6 +59,7 @@ export function AdminUsersTab({
   canvasserOptions,
 }: AdminUsersTabProps) {
   const { showToast } = useToast();
+  const confirm = useConfirm();
   const { data, isLoading } = useAdminUsers(true);
   const createMutation = useCreateAdminUser();
   const updateMutation = useUpdateAdminUser();
@@ -176,9 +177,16 @@ export function AdminUsersTab({
   };
 
   const handleDelete = async (u: AdminUserItem) => {
-    const ok = window.confirm(
-      `Hapus akun user "${u.username || u.fullName || u.email}"? User tersebut tidak akan bisa mengakses sistem lagi.`
-    );
+    const label = u.username ? `@${u.username}` : u.fullName || u.email;
+    const ok = await confirm({
+      title: 'Hapus Akun User?',
+      description: `Anda akan menghapus akun "${label}" (${u.fullName || u.email}).`,
+      details:
+        'Akun ini akan dihapus permanen dari sistem & Neon Auth sehingga tidak dapat digunakan untuk login lagi.',
+      confirmLabel: 'Ya, Hapus User',
+      cancelLabel: 'Batal',
+      variant: 'danger',
+    });
     if (!ok) return;
 
     try {

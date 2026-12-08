@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { AppShell } from '@/components/app-shell';
 import { Modal } from '@/components/ui/modal';
-import { useToast } from '@/components/providers';
+import { useConfirm, useToast } from '@/components/providers';
 import {
   useDeleteStockOpname,
   useSaveStockOpname,
@@ -37,6 +37,7 @@ interface EditableRow {
 
 export default function StockOpnamePage() {
   const { showToast } = useToast();
+  const confirm = useConfirm();
   const { data: stockData } = useStockDataset();
 
   const [filterDate, setFilterDate] = useState('');
@@ -220,8 +221,15 @@ export default function StockOpnamePage() {
   };
 
   const handleDelete = async (record: StockOpnameRecord) => {
-    if (!window.confirm(`Hapus laporan SO ${record.kode} (${record.location})?`))
-      return;
+    const ok = await confirm({
+      title: 'Hapus Laporan Stock Opname?',
+      description: `Laporan SO ${record.kode} untuk lokasi "${record.location}" akan dihapus permanen.`,
+      details: 'Riwayat hasil pengecekan fisik pada laporan ini tidak dapat dipulihkan.',
+      confirmLabel: 'Ya, Hapus Laporan',
+      cancelLabel: 'Batal',
+      variant: 'danger',
+    });
+    if (!ok) return;
     try {
       await deleteMutation.mutateAsync(record.id);
       setDetailRecord(null);

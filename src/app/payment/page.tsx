@@ -29,7 +29,7 @@ import {
 } from 'lucide-react';
 import { AppShell } from '@/components/app-shell';
 import { Modal } from '@/components/ui/modal';
-import { useToast } from '@/components/providers';
+import { useConfirm, useToast } from '@/components/providers';
 import { useStockDataset } from '@/hooks/use-stock';
 import { useAuthStatus } from '@/hooks/use-auth-status';
 import {
@@ -119,6 +119,7 @@ function buildResiFilenamePreview(params: {
 
 export default function PaymentPage() {
   const { showToast } = useToast();
+  const confirm = useConfirm();
   const { data: stockData } = useStockDataset();
   const { data: authStatus } = useAuthStatus();
   const isAdmin =
@@ -520,11 +521,19 @@ export default function PaymentPage() {
   };
 
   const handleDelete = async (rec: PaymentRecord) => {
-    const ok = window.confirm(
-      `Hapus data payment ${rec.canvasserName} (${
+    const ok = await confirm({
+      title: 'Hapus Data Payment?',
+      description: `Transaksi milik ${rec.canvasserName} (${
         rec.productName || rec.kode
-      }) beserta file resinya?`
-    );
+      }) akan dihapus permanen.`,
+      details:
+        rec.resiKey || rec.resiFilename
+          ? 'Bukti resi yang sudah terupload untuk transaksi ini juga akan ikut dihapus dari storage.'
+          : 'Tindakan ini tidak dapat dibatalkan.',
+      confirmLabel: 'Ya, Hapus Payment',
+      cancelLabel: 'Batal',
+      variant: 'danger',
+    });
     if (!ok) return;
 
     try {
