@@ -151,6 +151,8 @@ export function useUpdateAdminUser() {
       id: string;
       username?: string;
       fullName?: string;
+      email?: string;
+      newPassword?: string;
       role: 'admin' | 'supervisor' | 'canvasser';
       spvName?: string;
       canvasserName?: string;

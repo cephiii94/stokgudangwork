@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import {
   ensureProfilesSchema,
+  getNeonAuth,
   normalizeUsername,
   requireAdminAccess,
   usernameToInternalEmail,
@@ -42,6 +43,47 @@ function mapProfileRow(row: Record<string, unknown>): AdminUserProfile {
       ? String(row.updated_at)
       : new Date().toISOString(),
   };
+}
+
+/**
+ * Resolve actual user ID in neon_auth."user" by profile ID or email fallback.
+ */
+async function resolveNeonAuthUserId(
+  sql: NonNullable<ReturnType<typeof getNeonSql>>,
+  profileId: string,
+  email: string | null
+): Promise<string> {
+  try {
+    const byId = (await sql`
+      SELECT id FROM neon_auth."user" WHERE id::text = ${profileId} LIMIT 1
+    `) as Array<{ id: string }>;
+    if (byId[0]?.id) return String(byId[0].id);
+
+    if (email) {
+      const byEmail = (await sql`
+        SELECT id FROM neon_auth."user" WHERE LOWER(email) = ${email.toLowerCase()} LIMIT 1
+      `) as Array<{ id: string }>;
+      if (byEmail[0]?.id) return String(byEmail[0].id);
+    }
+  } catch {
+    // Fallback ke profileId jika schema neon_auth tidak bisa di-query
+  }
+  return profileId;
+}
+
+function formatNeonAuthAdminError(
+  error: { message?: string; status?: number; code?: string } | null | undefined,
+  fallback: string
+): string {
+  const status = error?.status;
+  const msg = error?.message || '';
+  if (
+    status === 403 ||
+    /forbidden|not allowed|admin/i.test(msg)
+  ) {
+    return `${fallback}: akun Admin Anda perlu memiliki role "admin" di Neon Console → Auth → Users. (${msg || 'HTTP 403'})`;
+  }
+  return msg || fallback;
 }
 
 export async function GET() {
@@ -169,40 +211,59 @@ export async function POST(request: NextRequest) {
 
     // Daftarkan ke Neon Auth secara langsung server-side TANPA menimpa cookie session Admin
     if (isNeonAuthConfigured()) {
-      const baseUrl = process.env.NEON_AUTH_BASE_URL!.trim().replace(/\/$/, '');
-      const origin =
-        request.headers.get('origin') || new URL(request.url).origin;
+      const neonAuth = getNeonAuth();
+      let createdViaAdminApi = false;
 
-      const signUpRes = await fetch(`${baseUrl}/sign-up/email`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Origin: origin,
-        },
-        body: JSON.stringify({
-          name: fullName,
+      if (neonAuth) {
+        const adminCreateRes = await neonAuth.admin.createUser({
           email: resolvedEmail,
           password,
-        }),
-      });
+          name: fullName,
+          role: role === 'admin' ? 'admin' : 'user',
+        });
 
-      const signUpJson = (await signUpRes.json().catch(() => ({}))) as {
-        user?: { id?: string; email?: string };
-        message?: string;
-        error?: { message?: string } | string;
-      };
-
-      if (!signUpRes.ok || !signUpJson?.user?.id) {
-        const errMsg =
-          signUpJson?.message ||
-          (typeof signUpJson?.error === 'string'
-            ? signUpJson.error
-            : signUpJson?.error?.message) ||
-          `Gagal mendaftarkan user ke Neon Auth (HTTP ${signUpRes.status}). Pastikan domain ${origin} sudah ada di Trusted Domains Neon Auth.`;
-        return NextResponse.json({ error: errMsg }, { status: 400 });
+        if (!adminCreateRes.error && adminCreateRes.data?.user?.id) {
+          createdUserId = adminCreateRes.data.user.id;
+          createdViaAdminApi = true;
+        }
       }
 
-      createdUserId = signUpJson.user.id;
+      if (!createdViaAdminApi) {
+        const baseUrl = process.env.NEON_AUTH_BASE_URL!.trim().replace(/\/$/, '');
+        const origin =
+          request.headers.get('origin') || new URL(request.url).origin;
+
+        const signUpRes = await fetch(`${baseUrl}/sign-up/email`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: origin,
+          },
+          body: JSON.stringify({
+            name: fullName,
+            email: resolvedEmail,
+            password,
+          }),
+        });
+
+        const signUpJson = (await signUpRes.json().catch(() => ({}))) as {
+          user?: { id?: string; email?: string };
+          message?: string;
+          error?: { message?: string } | string;
+        };
+
+        if (!signUpRes.ok || !signUpJson?.user?.id) {
+          const errMsg =
+            signUpJson?.message ||
+            (typeof signUpJson?.error === 'string'
+              ? signUpJson.error
+              : signUpJson?.error?.message) ||
+            `Gagal mendaftarkan user ke Neon Auth (HTTP ${signUpRes.status}). Pastikan domain ${origin} sudah ada di Trusted Domains Neon Auth.`;
+          return NextResponse.json({ error: errMsg }, { status: 400 });
+        }
+
+        createdUserId = signUpJson.user.id;
+      }
     }
 
     const rows = (await sql`
@@ -274,6 +335,8 @@ export async function PATCH(request: NextRequest) {
       id?: string;
       username?: string;
       fullName?: string;
+      email?: string;
+      newPassword?: string;
       role?: 'admin' | 'supervisor' | 'canvasser';
       spvName?: string;
       canvasserName?: string;
@@ -287,10 +350,66 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
-    const cleanUsername = body.username
-      ? normalizeUsername(body.username)
-      : '';
-    const fullName = String(body.fullName ?? '').trim();
+    const existingRows = (await sql`
+      SELECT id, username, email, full_name, role, spv_name, canvasser_name
+      FROM public.profiles
+      WHERE id = ${id}
+      LIMIT 1
+    `) as Array<{
+      id: string;
+      username: string | null;
+      email: string | null;
+      full_name: string;
+      role: 'admin' | 'supervisor' | 'canvasser';
+      spv_name: string | null;
+      canvasser_name: string | null;
+    }>;
+
+    const existing = existingRows[0];
+    if (!existing) {
+      return NextResponse.json(
+        { error: 'User tidak ditemukan.' },
+        { status: 404 }
+      );
+    }
+
+    const rawUsername =
+      body.username !== undefined ? String(body.username).trim() : undefined;
+    const cleanUsername =
+      rawUsername !== undefined ? normalizeUsername(rawUsername) : existing.username ?? '';
+
+    if (rawUsername && cleanUsername.length < 3) {
+      return NextResponse.json(
+        { error: 'Username minimal 3 karakter (huruf/angka/.-_).' },
+        { status: 400 }
+      );
+    }
+
+    const fullName = String(body.fullName ?? '').trim() || existing.full_name;
+    const rawEmail =
+      body.email !== undefined
+        ? String(body.email).trim().toLowerCase()
+        : (existing.email ?? '').trim().toLowerCase();
+    const emailChanged =
+      Boolean(rawEmail) &&
+      rawEmail !== (existing.email ?? '').trim().toLowerCase();
+
+    if (emailChanged && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+      return NextResponse.json(
+        { error: 'Format email tidak valid.' },
+        { status: 400 }
+      );
+    }
+
+    const newPassword = String(body.newPassword ?? '');
+    const passwordChanged = newPassword.length > 0;
+    if (passwordChanged && newPassword.length < 8) {
+      return NextResponse.json(
+        { error: 'Password baru minimal 8 karakter.' },
+        { status: 400 }
+      );
+    }
+
     const role: 'admin' | 'supervisor' | 'canvasser' =
       body.role === 'admin' || body.role === 'supervisor'
         ? body.role
@@ -305,15 +424,30 @@ export async function PATCH(request: NextRequest) {
       role === 'canvasser' ? String(body.canvasserName ?? '').trim() : '';
 
     if (cleanUsername) {
-      const dup = (await sql`
+      const dupUsername = (await sql`
         SELECT id FROM public.profiles
         WHERE LOWER(COALESCE(username, '')) = ${cleanUsername}
           AND id <> ${id}
         LIMIT 1
       `) as Array<{ id: string }>;
-      if (dup.length > 0) {
+      if (dupUsername.length > 0) {
         return NextResponse.json(
           { error: `Username "${cleanUsername}" sudah dipakai user lain.` },
+          { status: 409 }
+        );
+      }
+    }
+
+    if (emailChanged) {
+      const dupEmail = (await sql`
+        SELECT id FROM public.profiles
+        WHERE LOWER(COALESCE(email, '')) = ${rawEmail}
+          AND id <> ${id}
+        LIMIT 1
+      `) as Array<{ id: string }>;
+      if (dupEmail.length > 0) {
+        return NextResponse.json(
+          { error: `Email "${rawEmail}" sudah dipakai user lain.` },
           { status: 409 }
         );
       }
@@ -327,11 +461,83 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
+    // Sinkronkan password / nama / email / role ke Neon Auth
+    if (isNeonAuthConfigured()) {
+      const neonAuth = getNeonAuth();
+      if (neonAuth) {
+        const neonAuthUserId = await resolveNeonAuthUserId(
+          sql,
+          id,
+          existing.email
+        );
+
+        // 1. Update password jika diisi
+        if (passwordChanged) {
+          const pwdRes = await neonAuth.admin.setUserPassword({
+            userId: neonAuthUserId,
+            newPassword,
+          });
+
+          if (pwdRes.error) {
+            return NextResponse.json(
+              {
+                error: formatNeonAuthAdminError(
+                  pwdRes.error,
+                  'Gagal mengubah password user di Neon Auth'
+                ),
+              },
+              { status: pwdRes.error.status === 403 ? 403 : 400 }
+            );
+          }
+        }
+
+        // 2. Update email & nama di Neon Auth jika berubah
+        const neonUpdateData: Record<string, unknown> = {};
+        if (fullName && fullName !== existing.full_name) {
+          neonUpdateData.name = fullName;
+        }
+        if (emailChanged) {
+          neonUpdateData.email = rawEmail;
+        }
+
+        if (Object.keys(neonUpdateData).length > 0) {
+          const updRes = await neonAuth.admin.updateUser({
+            userId: neonAuthUserId,
+            data: neonUpdateData,
+          });
+          if (updRes.error && emailChanged) {
+            return NextResponse.json(
+              {
+                error: formatNeonAuthAdminError(
+                  updRes.error,
+                  'Gagal memperbarui email login di Neon Auth'
+                ),
+              },
+              { status: updRes.error.status === 403 ? 403 : 400 }
+            );
+          }
+        }
+
+        // 3. Sinkronkan role admin/user di Neon Auth (best-effort)
+        const wasAdmin = existing.role === 'admin';
+        const isNowAdmin = role === 'admin';
+        if (wasAdmin !== isNowAdmin) {
+          await neonAuth.admin
+            .setRole({
+              userId: neonAuthUserId,
+              role: isNowAdmin ? 'admin' : 'user',
+            })
+            .catch(() => {});
+        }
+      }
+    }
+
     const rows = (await sql`
       UPDATE public.profiles
       SET
         username = ${cleanUsername || null},
-        full_name = CASE WHEN ${fullName} <> '' THEN ${fullName} ELSE full_name END,
+        email = ${rawEmail || existing.email},
+        full_name = ${fullName},
         role = ${role}::user_role,
         spv_name = ${spvName || null},
         canvasser_name = ${canvasserName || null},
@@ -347,10 +553,13 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
+    const updatedParts: string[] = ['profil'];
+    if (passwordChanged) updatedParts.push('password');
+
     return NextResponse.json({
       ok: true,
       user: mapProfileRow(rows[0]),
-      message: 'Profil & role user berhasil diperbarui.',
+      message: `Data ${updatedParts.join(' & ')} user "${cleanUsername || fullName}" berhasil diperbarui.`,
     });
   } catch (error) {
     console.error('[API /api/admin/users PATCH]', error);
@@ -396,16 +605,25 @@ export async function DELETE(request: NextRequest) {
     }
 
     await ensureProfilesSchema();
-    await sql`DELETE FROM public.profiles WHERE id = ${id}`;
+    const existingRows = (await sql`
+      SELECT email FROM public.profiles WHERE id = ${id} LIMIT 1
+    `) as Array<{ email: string | null }>;
 
-    // Opsional: coba bersihkan juga dari neon_auth.user jika izin database mengizinkan
-    try {
-      await sql`DELETE FROM neon_auth.session WHERE "userId" = ${id}`;
-      await sql`DELETE FROM neon_auth.account WHERE "userId" = ${id}`;
-      await sql`DELETE FROM neon_auth."user" WHERE id = ${id}`;
-    } catch {
-      // Abaikan jika schema neon_auth read-only bagi role SQL saat ini
+    if (isNeonAuthConfigured()) {
+      const neonAuth = getNeonAuth();
+      if (neonAuth) {
+        const neonAuthUserId = await resolveNeonAuthUserId(
+          sql,
+          id,
+          existingRows[0]?.email ?? null
+        );
+        await neonAuth.admin
+          .removeUser({ userId: neonAuthUserId })
+          .catch(() => {});
+      }
     }
+
+    await sql`DELETE FROM public.profiles WHERE id = ${id}`;
 
     return NextResponse.json({
       ok: true,
