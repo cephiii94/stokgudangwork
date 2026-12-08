@@ -1,16 +1,155 @@
 import * as XLSX from 'xlsx';
 import type {
   CanvasserProductGroup,
+  DetectedExcelCategory,
   GudangItem,
+  PaymentRecord,
   StockOpnameRecord,
   SyncCanvasserRawItem,
+  SyncOpnameRawItem,
   SyncPayload,
+  SyncPaymentRawItem,
 } from '@/types/stock';
 import {
   formatIndonesianDate,
   normalizeSlug,
   normalizeText,
 } from '@/lib/utils';
+
+export type ExcelParseTarget =
+  | 'auto'
+  | 'payment'
+  | 'stok'
+  | 'gudang'
+  | 'canvasser'
+  | 'opname';
+
+const KNOWN_HEADER_TOKENS = new Set([
+  'no',
+  'nomor',
+  'lastupdate',
+  'tanggal',
+  'tgl',
+  'date',
+  'spv',
+  'supervisor',
+  'canvasserid',
+  'canvassername',
+  'canvasser',
+  'productid',
+  'productname',
+  'produk',
+  'namaproduk',
+  'nama',
+  'totalproduct',
+  'totalpayment',
+  'nominal',
+  'stok',
+  'stock',
+  'provider',
+  'jenis',
+  'tipe',
+  'sn',
+  'msisdn',
+  'serialnumber',
+  'sistem',
+  'fisik',
+  'lokasi',
+  'kode',
+]);
+
+function normalizeHeaderToken(val: unknown): string {
+  return String(val ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, '');
+}
+
+export function detectCategoryFromFileName(
+  fileName: string
+): { target: ExcelParseTarget; label: string } | null {
+  const base = fileName.trim().toLowerCase();
+  if (/^(pay[-_\s.]|payment[-_\s.]|payment\.)/.test(base)) {
+    return { target: 'payment', label: 'Prefix nama file (pay-...)' };
+  }
+  if (/^(so[-_\s.]|opname[-_\s.]|rekap[-_\s]?so)/.test(base)) {
+    return { target: 'opname', label: 'Prefix nama file (so-...)' };
+  }
+  if (/^(stok[-_\s.]|stock[-_\s.]|gudang[-_\s.])/.test(base)) {
+    return { target: 'stok', label: 'Prefix nama file (stok-...)' };
+  }
+  if (/^(canvasser[-_\s.]|cvs[-_\s.]|sn[-_\s.])/.test(base)) {
+    return { target: 'canvasser', label: 'Prefix nama file (canvasser-...)' };
+  }
+  return null;
+}
+
+function extractSheetRowsWithSmartHeader(
+  ws: XLSX.WorkSheet
+): Record<string, unknown>[] {
+  const matrix = XLSX.utils.sheet_to_json<unknown[]>(ws, {
+    header: 1,
+    defval: '',
+  });
+  if (matrix.length === 0) return [];
+
+  // Cari baris header terbaik dalam 10 baris pertama (aman jika ada judul/baris kosong di atas tabel)
+  let headerRowIdx = 0;
+  let bestScore = -1;
+  const maxScan = Math.min(10, matrix.length);
+
+  for (let i = 0; i < maxScan; i++) {
+    const row = matrix[i];
+    if (!Array.isArray(row)) continue;
+    let score = 0;
+    for (const cell of row) {
+      const token = normalizeHeaderToken(cell);
+      if (token && KNOWN_HEADER_TOKENS.has(token)) {
+        score++;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      headerRowIdx = i;
+    }
+  }
+
+  // Jika baris pertama sudah standar atau tidak ditemukan skor lebih baik
+  if (bestScore <= 0) {
+    return XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, {
+      defval: '',
+    });
+  }
+
+  const headerCells = (matrix[headerRowIdx] ?? []).map((cell, idx) => {
+    const label = String(cell ?? '').trim();
+    return label || `__col_${idx}`;
+  });
+
+  const rows: Record<string, unknown>[] = [];
+  for (let r = headerRowIdx + 1; r < matrix.length; r++) {
+    const rawRow = matrix[r];
+    if (!Array.isArray(rawRow)) continue;
+    const hasContent = rawRow.some(
+      (v) => v !== '' && v !== null && v !== undefined
+    );
+    if (!hasContent) continue;
+
+    const obj: Record<string, unknown> = {};
+    for (let c = 0; c < headerCells.length; c++) {
+      obj[headerCells[c]] = rawRow[c] ?? '';
+    }
+    rows.push(obj);
+  }
+
+  return rows;
+}
+
+function formatIsoToDmy(isoDate: string): string {
+  const m = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return isoDate;
+  return `${m[3]}/${m[2]}/${m[1]}`;
+}
 
 export function exportGudangToExcel(items: GudangItem[]) {
   const rows = items.map((item, idx) => ({
@@ -24,7 +163,7 @@ export function exportGudangToExcel(items: GudangItem[]) {
 
   const wb = XLSX.utils.book_new();
   const ws = XLSX.utils.json_to_sheet(rows);
-  XLSX.utils.book_append_sheet(wb, ws, 'Stok Gudang');
+  XLSX.utils.book_append_sheet(wb, ws, 'Gudang');
   XLSX.writeFile(
     wb,
     `stok-gudang-ppu-${new Date().toISOString().slice(0, 10)}.xlsx`
@@ -49,10 +188,37 @@ export function exportCanvasserToExcel(groups: CanvasserProductGroup[]) {
 
   const wb = XLSX.utils.book_new();
   const ws = XLSX.utils.json_to_sheet(rows);
-  XLSX.utils.book_append_sheet(wb, ws, 'Stok Canvasser');
+  XLSX.utils.book_append_sheet(wb, ws, 'Canvasser');
   XLSX.writeFile(
     wb,
     `stok-canvasser-ppu-${new Date().toISOString().slice(0, 10)}.xlsx`
+  );
+}
+
+export function exportPaymentsToExcel(records: PaymentRecord[]) {
+  const rows = records.map((r, idx) => ({
+    No: r.rowNo ?? idx + 1,
+    'Last Update': formatIsoToDmy(r.date),
+    SPV: r.spv || '-',
+    'Canvasser ID': r.canvasserId || '-',
+    'Canvasser Name': r.canvasserName,
+    'Product ID': r.productId || '-',
+    'Product Name': r.productName || '-',
+    'Total Product': r.totalProduct,
+    'Total Payment': r.nominal,
+    'Status Resi': r.status === 'sudah_upload' ? 'Sudah Upload' : 'Belum Upload',
+    'Nama Pengirim': r.senderName || '-',
+    'Tanggal Transfer': r.transferDate ? formatIsoToDmy(r.transferDate) : '-',
+    'File Resi': r.resiFilename || '-',
+    Catatan: r.catatan || '',
+  }));
+
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.json_to_sheet(rows);
+  XLSX.utils.book_append_sheet(wb, ws, 'Payment');
+  XLSX.writeFile(
+    wb,
+    `data-payment-ppu-${new Date().toISOString().slice(0, 10)}.xlsx`
   );
 }
 
@@ -102,44 +268,449 @@ export function exportOpnameToExcel(records: StockOpnameRecord[]) {
   );
 }
 
-function getField(row: Record<string, unknown>, keys: string[]): string {
-  for (const [k, v] of Object.entries(row)) {
-    const cleanKey = k.trim().toLowerCase().replace(/[\s_-]+/g, '');
-    if (keys.includes(cleanKey) && v !== undefined && v !== null) {
-      return String(v).trim();
-    }
-  }
-  return '';
+export function exportAllDataToExcel(data: {
+  payments: PaymentRecord[];
+  gudang: GudangItem[];
+  canvasserProducts: CanvasserProductGroup[];
+  opnames: StockOpnameRecord[];
+}) {
+  const wb = XLSX.utils.book_new();
+
+  const paymentRows = data.payments.map((r, idx) => ({
+    No: r.rowNo ?? idx + 1,
+    'Last Update': formatIsoToDmy(r.date),
+    SPV: r.spv || '',
+    'Canvasser ID': r.canvasserId || '',
+    'Canvasser Name': r.canvasserName,
+    'Product ID': r.productId || '',
+    'Product Name': r.productName || '',
+    'Total Product': r.totalProduct,
+    'Total Payment': r.nominal,
+    'Status Resi': r.status === 'sudah_upload' ? 'Sudah Upload' : 'Belum Upload',
+    'Nama Pengirim': r.senderName || '',
+    'Tanggal Transfer': r.transferDate ? formatIsoToDmy(r.transferDate) : '',
+    'File Resi': r.resiFilename || '',
+  }));
+
+  const gudangRows = data.gudang.map((g, idx) => ({
+    No: idx + 1,
+    nama: g.nama,
+    provider: g.provider,
+    jenis: g.jenis,
+    tipe: g.tipe,
+    stok: g.stok,
+  }));
+
+  const canvasserRows = data.canvasserProducts.flatMap((group) =>
+    group.items.map((sn) => ({
+      canvasser: group.canvasser,
+      nama: group.nama,
+      provider: group.provider,
+      jenis: group.jenis,
+      tipe: group.tipe,
+      sn: sn.id,
+      status: sn.status,
+      alokasi: sn.alokasiAwal || '',
+    }))
+  );
+
+  const opnameRows = data.opnames.flatMap((r) =>
+    r.items.map((item) => ({
+      Kode: r.kode,
+      Tanggal: r.date,
+      Lokasi: r.location,
+      Produk: item.name,
+      Sistem: item.system,
+      Fisik: item.physical,
+      Keterangan: item.note || '',
+    }))
+  );
+
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(
+      paymentRows.length > 0
+        ? paymentRows
+        : [
+            {
+              No: 1,
+              'Last Update': '28/11/2026',
+              SPV: '',
+              'Canvasser ID': '',
+              'Canvasser Name': '',
+              'Product ID': '',
+              'Product Name': '',
+              'Total Product': 0,
+              'Total Payment': 0,
+            },
+          ]
+    ),
+    'Payment'
+  );
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(
+      gudangRows.length > 0
+        ? gudangRows
+        : [{ No: 1, nama: '', provider: '', jenis: '', tipe: '', stok: 0 }]
+    ),
+    'Gudang'
+  );
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(
+      canvasserRows.length > 0
+        ? canvasserRows
+        : [
+            {
+              canvasser: '',
+              nama: '',
+              provider: '',
+              jenis: '',
+              tipe: '',
+              sn: '',
+              status: 'Alokasi',
+            },
+          ]
+    ),
+    'Canvasser'
+  );
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(
+      opnameRows.length > 0
+        ? opnameRows
+        : [
+            {
+              Kode: '',
+              Tanggal: '',
+              Lokasi: 'Gudang',
+              Produk: '',
+              Sistem: 0,
+              Fisik: 0,
+              Keterangan: '',
+            },
+          ]
+    ),
+    'Rekap SO'
+  );
+
+  XLSX.writeFile(
+    wb,
+    `master-data-ppu-${new Date().toISOString().slice(0, 10)}.xlsx`
+  );
 }
 
-export async function parseExcelOrCsvFile(file: File): Promise<SyncPayload> {
+function getRawField(row: Record<string, unknown>, keys: string[]): unknown {
+  for (const [k, v] of Object.entries(row)) {
+    const cleanKey = k.trim().toLowerCase().replace(/[\s_-]+/g, '');
+    if (keys.includes(cleanKey) && v !== undefined && v !== null && v !== '') {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+function getField(row: Record<string, unknown>, keys: string[]): string {
+  const raw = getRawField(row, keys);
+  if (raw === undefined || raw === null) return '';
+  return String(raw).trim();
+}
+
+export function parseIndonesianNumber(val: unknown): number {
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? Math.round(val) : 0;
+  }
+  const raw = String(val ?? '').trim();
+  if (!raw) return 0;
+
+  // Hilangkan prefix mata uang & spasi (misal "Rp 30.000", "IDR 200,000")
+  let cleaned = raw.replace(/rp\.?|idr|\s+/gi, '');
+
+  // Format angka Indonesia dengan titik ribuan: "30.000", "1.250.000"
+  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
+    cleaned = cleaned.replace(/\./g, '').replace(',', '.');
+  } else if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(cleaned)) {
+    // Format angka US dengan koma ribuan: "30,000", "1,250,000.00"
+    cleaned = cleaned.replace(/,/g, '');
+  } else if (/^\d+\.\d{3}$/.test(cleaned)) {
+    // Kasus spesifik seperti "30.000" atau "200.000"
+    cleaned = cleaned.replace(/\./g, '');
+  } else {
+    cleaned = cleaned.replace(/[^\d.-]/g, '');
+  }
+
+  const parsed = Number(cleaned);
+  return Number.isFinite(parsed) ? Math.round(parsed) : 0;
+}
+
+export function parseExcelDateToIso(val: unknown): string {
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    const y = val.getFullYear();
+    const m = String(val.getMonth() + 1).padStart(2, '0');
+    const d = String(val.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
+  if (typeof val === 'number' && Number.isFinite(val) && val > 20000) {
+    const parsed = XLSX.SSF.parse_date_code(val);
+    if (parsed && parsed.y && parsed.m && parsed.d) {
+      return `${String(parsed.y).padStart(4, '0')}-${String(parsed.m).padStart(
+        2,
+        '0'
+      )}-${String(parsed.d).padStart(2, '0')}`;
+    }
+  }
+
+  const str = String(val ?? '').trim();
+  if (!str) return new Date().toISOString().slice(0, 10);
+
+  // Format YYYY-MM-DD atau YYYY/MM/DD
+  const isoMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (isoMatch) {
+    return `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(
+      2,
+      '0'
+    )}`;
+  }
+
+  // Format DD/MM/YYYY atau DD-MM-YYYY (sesuai contoh Excel: 28/11/2026)
+  const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+  if (dmyMatch) {
+    const day = Number(dmyMatch[1]);
+    const month = Number(dmyMatch[2]);
+    const year = dmyMatch[3];
+    // Handle jika input ternyata MM/DD/YYYY (bulan > 12)
+    if (month > 12 && day <= 12) {
+      return `${year}-${String(day).padStart(2, '0')}-${String(month).padStart(
+        2,
+        '0'
+      )}`;
+    }
+    return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(
+      2,
+      '0'
+    )}`;
+  }
+
+  const parsedDate = new Date(str);
+  if (!Number.isNaN(parsedDate.getTime())) {
+    return parsedDate.toISOString().slice(0, 10);
+  }
+
+  return new Date().toISOString().slice(0, 10);
+}
+
+export async function parseExcelOrCsvFile(
+  file: File,
+  targetHint: ExcelParseTarget = 'auto'
+): Promise<SyncPayload> {
   const buffer = await file.arrayBuffer();
-  const wb = XLSX.read(buffer, { type: 'array' });
+  const wb = XLSX.read(buffer, { type: 'array', cellDates: false });
+
+  const fileNameHint =
+    targetHint === 'auto' ? detectCategoryFromFileName(file.name) : null;
+  const effectiveTarget: ExcelParseTarget =
+    targetHint !== 'auto' ? targetHint : fileNameHint?.target ?? 'auto';
 
   const gudang: GudangItem[] = [];
   const canvasserItems: SyncCanvasserRawItem[] = [];
+  const payments: SyncPaymentRawItem[] = [];
+  const opnameItems: SyncOpnameRawItem[] = [];
+  const detectedSheets: string[] = [];
+  const warnings: string[] = [];
 
   for (const sheetName of wb.SheetNames) {
     const ws = wb.Sheets[sheetName];
-    const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, {
-      defval: '',
-    });
+    const rows = extractSheetRowsWithSmartHeader(ws);
     if (rows.length === 0) continue;
 
     const lowerSheet = sheetName.toLowerCase();
-    const firstKeys = Object.keys(rows[0]).map((k) =>
-      k.trim().toLowerCase().replace(/[\s_-]+/g, '')
-    );
-    const looksLikeCanvasser =
-      lowerSheet.includes('canvasser') ||
+    const firstKeys = Object.keys(rows[0]).map((k) => normalizeHeaderToken(k));
+
+    const headerLooksLikePayment =
+      firstKeys.includes('totalpayment') ||
+      firstKeys.includes('canvasserid') ||
+      firstKeys.includes('totalproduct') ||
+      (firstKeys.includes('canvassername') && firstKeys.includes('productname')) ||
+      (firstKeys.includes('spv') && firstKeys.includes('canvassername'));
+
+    const headerLooksLikeOpname =
+      firstKeys.includes('sistem') && firstKeys.includes('fisik');
+
+    const headerLooksLikeCanvasser =
       firstKeys.includes('sn') ||
       firstKeys.includes('msisdn') ||
-      firstKeys.includes('canvasser');
+      firstKeys.includes('serialnumber') ||
+      firstKeys.includes('noseri');
 
-    if (looksLikeCanvasser) {
+    const looksLikePayment =
+      effectiveTarget === 'payment' ||
+      (effectiveTarget === 'auto' &&
+        (lowerSheet.includes('payment') ||
+          lowerSheet.includes('bayar') ||
+          lowerSheet.includes('setoran') ||
+          headerLooksLikePayment));
+
+    const looksLikeOpname =
+      !looksLikePayment &&
+      (effectiveTarget === 'opname' ||
+        (effectiveTarget === 'auto' &&
+          (lowerSheet.includes('opname') ||
+            lowerSheet.includes('rekap') ||
+            headerLooksLikeOpname)));
+
+    const looksLikeCanvasser =
+      !looksLikePayment &&
+      !looksLikeOpname &&
+      (effectiveTarget === 'canvasser' ||
+        ((effectiveTarget === 'auto' || effectiveTarget === 'stok') &&
+          (lowerSheet.includes('canvasser') || headerLooksLikeCanvasser)));
+
+    if (looksLikePayment) {
+      detectedSheets.push(`${sheetName} (Payment)`);
+      let skipped = 0;
+      rows.forEach((row, idx) => {
+        const spv = getField(row, [
+          'spv',
+          'supervisor',
+          'namaspv',
+          'spvname',
+        ])
+          .replace(/\s+/g, ' ')
+          .trim();
+        const canvasserName = getField(row, [
+          'canvassername',
+          'namacanvasser',
+          'canvasser',
+          'sales',
+          'pembayar',
+        ]);
+        const canvasserId = getField(row, [
+          'canvasserid',
+          'idcanvasser',
+          'kodecanvasser',
+        ]);
+        const productId = getField(row, [
+          'productid',
+          'idproduk',
+          'kodeproduk',
+        ]);
+        const productName = getField(row, [
+          'productname',
+          'namaproduk',
+          'produk',
+          'product',
+        ]);
+        const rawNo = getRawField(row, ['no', 'nomor']);
+        const rawDate = getRawField(row, [
+          'lastupdate',
+          'tanggal',
+          'tgl',
+          'date',
+        ]);
+        const rawTotalProduct = getRawField(row, [
+          'totalproduct',
+          'totalproduk',
+          'qty',
+          'jumlahproduk',
+          'jumlah',
+        ]);
+        const rawTotalPayment = getRawField(row, [
+          'totalpayment',
+          'nominal',
+          'totalbayar',
+          'payment',
+          'total',
+        ]);
+
+        if (!canvasserName && !canvasserId) {
+          skipped++;
+          return;
+        }
+
+        const parsedNo =
+          rawNo !== undefined ? parseIndonesianNumber(rawNo) : idx + 1;
+
+        payments.push({
+          rowNo: parsedNo > 0 ? parsedNo : idx + 1,
+          date: parseExcelDateToIso(rawDate),
+          spv,
+          canvasserId,
+          canvasserName: canvasserName || canvasserId,
+          productId,
+          productName,
+          totalProduct: Math.max(0, parseIndonesianNumber(rawTotalProduct)),
+          nominal: Math.max(0, parseIndonesianNumber(rawTotalPayment)),
+          metode: getField(row, ['metode', 'method']) || 'Transfer Bank',
+          catatan: getField(row, ['catatan', 'keterangan', 'note']) || '',
+        });
+      });
+
+      if (skipped > 0) {
+        warnings.push(
+          `Sheet "${sheetName}": ${skipped} baris kosong/tanpa Canvasser dilewati.`
+        );
+      }
+    } else if (looksLikeOpname) {
+      detectedSheets.push(`${sheetName} (Rekap SO)`);
+      let skipped = 0;
       for (const row of rows) {
-        const canvasser = getField(row, ['canvasser', 'sales', 'namacanvasser']);
-        const nama = getField(row, ['nama', 'namaproduk', 'produk', 'product']);
+        const productName = getField(row, [
+          'produk',
+          'namaproduk',
+          'product',
+          'productname',
+          'nama',
+        ]);
+        const location = getField(row, ['lokasi', 'location', 'canvasser']);
+        if (!productName || !location) {
+          skipped++;
+          continue;
+        }
+        opnameItems.push({
+          kode: getField(row, ['kode', 'kodeso', 'code']) || undefined,
+          date: parseExcelDateToIso(
+            getRawField(row, ['tanggal', 'tgl', 'date', 'lastupdate'])
+          ),
+          location,
+          productName,
+          system: Math.max(
+            0,
+            parseIndonesianNumber(
+              getRawField(row, ['sistem', 'system', 'stoksistem'])
+            )
+          ),
+          physical: Math.max(
+            0,
+            parseIndonesianNumber(
+              getRawField(row, ['fisik', 'physical', 'stokfisik'])
+            )
+          ),
+          note: getField(row, ['keterangan', 'note', 'catatan']),
+        });
+      }
+      if (skipped > 0) {
+        warnings.push(
+          `Sheet "${sheetName}": ${skipped} baris SO tanpa Lokasi/Produk dilewati.`
+        );
+      }
+    } else if (looksLikeCanvasser) {
+      detectedSheets.push(`${sheetName} (SN Canvasser)`);
+      for (const row of rows) {
+        const canvasser = getField(row, [
+          'canvasser',
+          'canvassername',
+          'sales',
+          'namacanvasser',
+        ]);
+        const nama = getField(row, [
+          'nama',
+          'namaproduk',
+          'produk',
+          'product',
+          'productname',
+        ]);
         const sn = getField(row, ['sn', 'msisdn', 'serialnumber', 'noseri']);
         if (!canvasser || !nama || !sn) continue;
         canvasserItems.push({
@@ -154,31 +725,120 @@ export async function parseExcelOrCsvFile(file: File): Promise<SyncPayload> {
         });
       }
     } else {
+      detectedSheets.push(`${sheetName} (Stok Gudang)`);
       for (const row of rows) {
-        const nama = getField(row, ['nama', 'namaproduk', 'produk', 'product']);
+        const nama = getField(row, [
+          'nama',
+          'namaproduk',
+          'produk',
+          'product',
+          'productname',
+        ]);
         if (!nama) continue;
-        const stokStr = getField(row, ['stok', 'stock', 'qty', 'jumlah']);
+        const rawStok = getRawField(row, ['stok', 'stock', 'qty', 'jumlah']);
         gudang.push({
           nama,
           provider: normalizeText(getField(row, ['provider', 'operator'])),
           jenis: normalizeSlug(getField(row, ['jenis', 'kategori'])),
           tipe: normalizeText(getField(row, ['tipe', 'type'])),
-          stok: parseInt(stokStr, 10) || 0,
+          stok: Math.max(0, parseIndonesianNumber(rawStok)),
         });
       }
     }
   }
 
+  const activeModules = [
+    payments.length > 0 ? 'payment' : null,
+    gudang.length > 0 ? 'gudang' : null,
+    canvasserItems.length > 0 ? 'canvasser' : null,
+    opnameItems.length > 0 ? 'opname' : null,
+  ].filter(Boolean);
+
+  let detectedCategory: DetectedExcelCategory = 'master';
+  if (activeModules.length === 1) {
+    if (activeModules[0] === 'payment') detectedCategory = 'payment';
+    else if (activeModules[0] === 'opname') detectedCategory = 'opname';
+    else if (activeModules[0] === 'canvasser') detectedCategory = 'canvasser';
+    else if (activeModules[0] === 'gudang') detectedCategory = 'stok';
+  } else if (
+    activeModules.length === 2 &&
+    gudang.length > 0 &&
+    canvasserItems.length > 0 &&
+    payments.length === 0 &&
+    opnameItems.length === 0
+  ) {
+    detectedCategory = 'stok';
+  }
+
+  const detectionReason = fileNameHint
+    ? fileNameHint.label
+    : 'Deteksi header kolom cerdas otomatis';
+
   return {
     source: 'excel_upload',
     lastUpdate: formatIndonesianDate(),
+    fileName: file.name,
+    fileSize: file.size,
+    detectedCategory,
+    detectionReason,
     gudang,
     canvasserItems,
+    payments,
+    opnameItems,
+    detectedSheets,
+    warnings,
   };
+}
+
+export function downloadPaymentExcelTemplate() {
+  const wb = XLSX.utils.book_new();
+  const paymentSample = [
+    {
+      No: 1,
+      'Last Update': '28/11/2026',
+      SPV: 'ARMY ISMAWATI',
+      'Canvasser ID': 'FL-26116248',
+      'Canvasser Name': 'Titi rina rusdiana',
+      'Product ID': '2609002335',
+      'Product Name': 'SP Promotor A NEW',
+      'Total Product': 2,
+      'Total Payment': 30000,
+    },
+    {
+      No: 2,
+      'Last Update': '28/11/2026',
+      SPV: 'Muhammad Yusuf Abdillah Yahya',
+      'Canvasser ID': 'FL-26116243',
+      'Canvasser Name': 'Riski ramadani',
+      'Product ID': '2609002335',
+      'Product Name': 'SP Promotor A NEW',
+      'Total Product': 10,
+      'Total Payment': 150000,
+    },
+  ];
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(paymentSample),
+    'Payment'
+  );
+  XLSX.writeFile(wb, 'template-import-payment-ppu.xlsx');
 }
 
 export function downloadExcelTemplate() {
   const wb = XLSX.utils.book_new();
+  const paymentSample = [
+    {
+      No: 1,
+      'Last Update': '28/11/2026',
+      SPV: 'ARMY ISMAWATI',
+      'Canvasser ID': 'FL-26116248',
+      'Canvasser Name': 'Titi rina rusdiana',
+      'Product ID': '2609002335',
+      'Product Name': 'SP Promotor A NEW',
+      'Total Product': 2,
+      'Total Payment': 30000,
+    },
+  ];
   const gudangSample = [
     {
       nama: 'SP10K Axis Reguler',
@@ -206,6 +866,22 @@ export function downloadExcelTemplate() {
       status: 'Alokasi',
     },
   ];
+  const opnameSample = [
+    {
+      Kode: 'SO-20261128-001',
+      Tanggal: '28/11/2026',
+      Lokasi: 'Gudang',
+      Produk: 'SP10K Axis Reguler',
+      Sistem: 150,
+      Fisik: 150,
+      Keterangan: 'Sesuai',
+    },
+  ];
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(paymentSample),
+    'Payment'
+  );
   XLSX.utils.book_append_sheet(
     wb,
     XLSX.utils.json_to_sheet(gudangSample),
@@ -216,5 +892,10 @@ export function downloadExcelTemplate() {
     XLSX.utils.json_to_sheet(canvasserSample),
     'Canvasser'
   );
-  XLSX.writeFile(wb, 'template-import-stok-ppu.xlsx');
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(opnameSample),
+    'Rekap SO'
+  );
+  XLSX.writeFile(wb, 'template-master-ppu.xlsx');
 }

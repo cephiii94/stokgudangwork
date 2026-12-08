@@ -1,0 +1,408 @@
+import { NextRequest, NextResponse } from 'next/server';
+import {
+  deletePayment,
+  getPaymentById,
+  listPayments,
+  normalizePaymentStatus,
+  savePayment,
+  updatePaymentStatus,
+} from '@/lib/data/payment-service';
+import { uploadReceiptToStorage } from '@/lib/storage/s3';
+import { getServerSessionUser, requireAdminAccess } from '@/lib/auth/server';
+import { isNeonAuthConfigured } from '@/lib/db/config';
+import type { PaymentStatus } from '@/types/stock';
+
+export const dynamic = 'force-dynamic';
+
+export async function GET(request: NextRequest) {
+  try {
+    if (isNeonAuthConfigured()) {
+      const user = await getServerSessionUser();
+      if (!user) {
+        return NextResponse.json(
+          { error: 'Unauthorized. Silakan login terlebih dahulu.' },
+          { status: 401 }
+        );
+      }
+    }
+
+    const { searchParams } = new URL(request.url);
+    const date = searchParams.get('date') || undefined;
+    const spv = searchParams.get('spv') || undefined;
+    const canvasser = searchParams.get('canvasser') || undefined;
+    const status = searchParams.get('status') || undefined;
+    const search = searchParams.get('search') || undefined;
+
+    const result = await listPayments({ date, spv, canvasser, status, search });
+    return NextResponse.json(result);
+  } catch (error) {
+    console.error('[API /api/payments GET]', error);
+    return NextResponse.json(
+      { error: 'Gagal mengambil data pembayaran.' },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const user = isNeonAuthConfigured() ? await getServerSessionUser() : null;
+    if (isNeonAuthConfigured() && !user) {
+      return NextResponse.json(
+        { error: 'Unauthorized. Silakan login terlebih dahulu.' },
+        { status: 401 }
+      );
+    }
+
+    const contentType = request.headers.get('content-type') || '';
+
+    let id: string | undefined;
+    let rowNo: number | null | undefined;
+    let date = '';
+    let spv = '';
+    let canvasserId = '';
+    let canvasserName = '';
+    let productId = '';
+    let productName = '';
+    let totalProduct = 0;
+    let metode = 'Transfer Bank';
+    let nominal = 0;
+    let status: PaymentStatus | undefined;
+    let senderName = '';
+    let transferDate = '';
+    let catatan = '';
+    let removeResi = false;
+    let quickResiOnly = false;
+    let rawResiFile: File | null = null;
+    let uploadedResi:
+      | {
+          key: string;
+          filename: string;
+          mimeType: string;
+          size: number;
+          storage: 's3' | 'local';
+        }
+      | null = null;
+
+    if (contentType.includes('multipart/form-data')) {
+      const formData = await request.formData();
+      id = String(formData.get('id') || '').trim() || undefined;
+      quickResiOnly = String(formData.get('quickResiOnly') || '') === 'true';
+
+      const rawRowNo = String(formData.get('rowNo') || '').trim();
+      rowNo = rawRowNo ? Number(rawRowNo) : undefined;
+
+      date = String(formData.get('date') || '').trim();
+      spv = String(formData.get('spv') || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      canvasserId = String(formData.get('canvasserId') || '').trim();
+      canvasserName = String(formData.get('canvasserName') || '').trim();
+      productId = String(formData.get('productId') || '').trim();
+      productName = String(formData.get('productName') || '').trim();
+      totalProduct = Number(formData.get('totalProduct') || 0);
+      metode = String(formData.get('metode') || 'Transfer Bank').trim();
+      nominal = Number(formData.get('nominal') || 0);
+      const rawStatus = String(formData.get('status') || '').trim();
+      status =
+        rawStatus === 'sudah_upload' || rawStatus === 'belum_upload'
+          ? rawStatus
+          : undefined;
+      senderName = String(formData.get('senderName') || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      transferDate = String(formData.get('transferDate') || '').trim();
+      catatan = String(formData.get('catatan') || '').trim();
+      removeResi = String(formData.get('removeResi') || '') === 'true';
+
+      const file = formData.get('resi');
+      if (file instanceof File && file.size > 0) {
+        rawResiFile = file;
+      }
+    } else {
+      const body = (await request.json()) as {
+        id?: string;
+        rowNo?: number | null;
+        date?: string;
+        spv?: string;
+        canvasserId?: string;
+        canvasserName?: string;
+        productId?: string;
+        productName?: string;
+        totalProduct?: number;
+        metode?: string;
+        nominal?: number;
+        status?: PaymentStatus;
+        senderName?: string;
+        transferDate?: string;
+        catatan?: string;
+        removeResi?: boolean;
+      };
+      id = body.id?.trim() || undefined;
+      rowNo = body.rowNo;
+      date = String(body.date || '').trim();
+      spv = String(body.spv || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      canvasserId = String(body.canvasserId || '').trim();
+      canvasserName = String(body.canvasserName || '').trim();
+      productId = String(body.productId || '').trim();
+      productName = String(body.productName || '').trim();
+      totalProduct = Number(body.totalProduct || 0);
+      metode = String(body.metode || 'Transfer Bank').trim();
+      nominal = Number(body.nominal || 0);
+      status =
+        body.status === 'sudah_upload' || body.status === 'belum_upload'
+          ? body.status
+          : undefined;
+      senderName = String(body.senderName || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      transferDate = String(body.transferDate || '').trim();
+      catatan = String(body.catatan || '').trim();
+      removeResi = Boolean(body.removeResi);
+    }
+
+    // Validasi wajib Nama Pengirim & Tanggal Transfer saat upload bukti resi
+    if (rawResiFile) {
+      if (!senderName) {
+        return NextResponse.json(
+          { error: 'Nama Pengirim wajib diisi sebelum upload bukti payment.' },
+          { status: 400 }
+        );
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(transferDate)) {
+        return NextResponse.json(
+          {
+            error:
+              'Tanggal Transfer wajib diisi dengan format tanggal yang valid.',
+          },
+          { status: 400 }
+        );
+      }
+    }
+
+    // Mode cepat: hanya upload/lampirkan resi untuk record payment yang sudah ada (diizinkan untuk user & admin)
+    if (quickResiOnly && id) {
+      const existing = await getPaymentById(id);
+      if (!existing) {
+        return NextResponse.json(
+          { error: 'Data payment tidak ditemukan.' },
+          { status: 404 }
+        );
+      }
+      const isAdminUser = !isNeonAuthConfigured() || user?.role === 'admin';
+      if (removeResi && !isAdminUser) {
+        return NextResponse.json(
+          { error: 'Hanya Admin yang dapat menghapus resi.' },
+          { status: 403 }
+        );
+      }
+      if (!rawResiFile && !removeResi) {
+        return NextResponse.json(
+          { error: 'File resi wajib dipilih.' },
+          { status: 400 }
+        );
+      }
+
+      if (rawResiFile) {
+        const arrayBuffer = await rawResiFile.arrayBuffer();
+        const buffer = Buffer.from(arrayBuffer);
+        uploadedResi = await uploadReceiptToStorage({
+          buffer,
+          filename: rawResiFile.name || 'resi',
+          mimeType: rawResiFile.type || 'application/octet-stream',
+          paymentCode: existing.kode,
+          spv: existing.spv,
+          canvasserName: existing.canvasserName,
+          paymentDate: existing.date,
+          senderName,
+          transferDate,
+          productId: existing.productId,
+        });
+      }
+
+      const result = await savePayment({
+        id: existing.id,
+        rowNo: existing.rowNo,
+        date: existing.date,
+        spv: existing.spv,
+        canvasserId: existing.canvasserId,
+        canvasserName: existing.canvasserName,
+        productId: existing.productId,
+        productName: existing.productName,
+        totalProduct: existing.totalProduct,
+        metode: existing.metode,
+        nominal: existing.nominal,
+        status: uploadedResi ? 'sudah_upload' : 'belum_upload',
+        senderName: uploadedResi ? senderName : existing.senderName,
+        transferDate: uploadedResi ? transferDate : existing.transferDate,
+        catatan: catatan || existing.catatan,
+        resi: uploadedResi,
+        removeResi,
+        createdById: user?.id ?? null,
+        createdByName: user?.name || existing.createdByName || 'Admin',
+      });
+      return NextResponse.json(result, { status: 200 });
+    }
+
+    // Tambah / Edit data payment lengkap hanya untuk Admin
+    const adminCheck = await requireAdminAccess();
+    if (!adminCheck.allowed) {
+      return NextResponse.json(
+        { error: adminCheck.error || 'Aksi ini hanya untuk Admin.' },
+        { status: adminCheck.status ?? 403 }
+      );
+    }
+
+    if (!date || !canvasserName) {
+      return NextResponse.json(
+        { error: 'Tanggal (Last Update) dan Canvasser Name wajib diisi.' },
+        { status: 400 }
+      );
+    }
+
+    if (Number.isNaN(nominal) || nominal <= 0) {
+      return NextResponse.json(
+        { error: 'Total Payment harus lebih dari 0.' },
+        { status: 400 }
+      );
+    }
+
+    if (rawResiFile) {
+      const arrayBuffer = await rawResiFile.arrayBuffer();
+      const buffer = Buffer.from(arrayBuffer);
+      uploadedResi = await uploadReceiptToStorage({
+        buffer,
+        filename: rawResiFile.name || 'resi',
+        mimeType: rawResiFile.type || 'application/octet-stream',
+        paymentCode: `PAY-${date.replace(/-/g, '') || 'RESI'}`,
+        spv,
+        canvasserName,
+        paymentDate: date,
+        senderName,
+        transferDate,
+        productId,
+      });
+    }
+
+    const resolvedStatus = uploadedResi
+      ? 'sudah_upload'
+      : removeResi
+      ? 'belum_upload'
+      : normalizePaymentStatus(status, false);
+
+    const result = await savePayment({
+      id,
+      rowNo,
+      date,
+      spv,
+      canvasserId,
+      canvasserName,
+      productId,
+      productName,
+      totalProduct: Number.isNaN(totalProduct) ? 0 : totalProduct,
+      metode,
+      nominal,
+      status: resolvedStatus,
+      senderName,
+      transferDate: transferDate || null,
+      catatan,
+      resi: uploadedResi,
+      removeResi,
+      createdById: user?.id ?? null,
+      createdByName: user?.name || 'Admin',
+    });
+
+    return NextResponse.json(result, { status: id ? 200 : 201 });
+  } catch (error) {
+    console.error('[API /api/payments POST]', error);
+    return NextResponse.json(
+      {
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Gagal menyimpan data pembayaran.',
+      },
+      { status: 500 }
+    );
+  }
+}
+
+export async function PATCH(request: NextRequest) {
+  try {
+    const adminCheck = await requireAdminAccess();
+    if (!adminCheck.allowed) {
+      return NextResponse.json(
+        { error: adminCheck.error || 'Aksi ini hanya untuk Admin.' },
+        { status: adminCheck.status ?? 403 }
+      );
+    }
+
+    const body = (await request.json()) as {
+      id?: string;
+      status?: PaymentStatus;
+    };
+
+    if (
+      !body.id ||
+      !body.status ||
+      !['belum_upload', 'sudah_upload'].includes(body.status)
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            'Parameter id dan status (belum_upload / sudah_upload) wajib valid.',
+        },
+        { status: 400 }
+      );
+    }
+
+    const result = await updatePaymentStatus(body.id, body.status);
+    if (!result.record) {
+      return NextResponse.json(
+        { error: 'Data pembayaran tidak ditemukan.' },
+        { status: 404 }
+      );
+    }
+
+    return NextResponse.json(result);
+  } catch (error) {
+    console.error('[API /api/payments PATCH]', error);
+    return NextResponse.json(
+      { error: 'Gagal memperbarui status pembayaran.' },
+      { status: 500 }
+    );
+  }
+}
+
+export async function DELETE(request: NextRequest) {
+  try {
+    const adminCheck = await requireAdminAccess();
+    if (!adminCheck.allowed) {
+      return NextResponse.json(
+        { error: adminCheck.error || 'Hanya Admin yang dapat menghapus payment.' },
+        { status: adminCheck.status ?? 403 }
+      );
+    }
+
+    const { searchParams } = new URL(request.url);
+    const id = searchParams.get('id');
+
+    if (!id) {
+      return NextResponse.json(
+        { error: 'Parameter id wajib diberikan.' },
+        { status: 400 }
+      );
+    }
+
+    const result = await deletePayment(id);
+    return NextResponse.json(result);
+  } catch (error) {
+    console.error('[API /api/payments DELETE]', error);
+    return NextResponse.json(
+      { error: 'Gagal menghapus data pembayaran.' },
+      { status: 500 }
+    );
+  }
+}

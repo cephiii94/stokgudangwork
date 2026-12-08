@@ -11,6 +11,16 @@ export function formatNumber(num: number | string | null | undefined): string {
   return parsed.toLocaleString('id-ID');
 }
 
+export function formatRupiah(amount: number | string | null | undefined): string {
+  const parsed = Number(amount ?? 0);
+  if (Number.isNaN(parsed)) return 'Rp 0';
+  return new Intl.NumberFormat('id-ID', {
+    style: 'currency',
+    currency: 'IDR',
+    maximumFractionDigits: 0,
+  }).format(parsed);
+}
+
 const MONTH_MAP: Record<string, number> = {
   januari: 0,
   februari: 1,

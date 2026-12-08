@@ -200,7 +200,7 @@ export default function StockOpnamePage() {
       });
       showToast(
         `Laporan SO berhasil disimpan (${
-          res.storage === 'supabase' ? 'Supabase DB' : 'Penyimpanan Lokal'
+          res.storage === 'neon' ? 'Neon PostgreSQL' : 'Penyimpanan Lokal'
         }).`,
         'success'
       );
@@ -242,8 +242,8 @@ export default function StockOpnamePage() {
     <AppShell
       title="Rekap Stock Opname (SO)"
       subtitle={`Catat hasil opname fisik gudang & canvasser secara permanen (${
-        opnameData?.storage === 'supabase'
-          ? 'tersimpan di Supabase'
+        opnameData?.storage === 'neon'
+          ? 'tersimpan di Neon PostgreSQL'
           : 'tersimpan di server lokal'
       })`}
     >

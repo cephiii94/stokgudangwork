@@ -47,18 +47,23 @@ export function Modal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 backdrop-blur-xs sm:p-4"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/60 p-0 backdrop-blur-xs sm:items-center sm:p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div
         className={cn(
-          'flex max-h-[90vh] w-full flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] shadow-2xl',
+          'flex max-h-[92vh] w-full flex-col overflow-hidden rounded-t-3xl border border-[var(--border-color)] bg-[var(--bg-surface)] shadow-2xl sm:max-h-[90vh] sm:rounded-2xl',
           SIZE_CLASSES[size]
         )}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-[var(--border-color)] px-5 py-4">
+        {/* Mobile grab handle */}
+        <div className="flex justify-center pt-2.5 sm:hidden">
+          <div className="h-1 w-10 rounded-full bg-slate-300 dark:bg-slate-700" />
+        </div>
+
+        <div className="flex items-start justify-between gap-4 border-b border-[var(--border-color)] px-4 py-3.5 sm:px-5 sm:py-4">
           <div className="min-w-0">
             <h3 className="text-base font-semibold text-[var(--text-primary)] sm:text-lg">
               {title}
@@ -79,10 +84,10 @@ export function Modal({
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
+        <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-5">{children}</div>
 
         {footer && (
-          <div className="border-t border-[var(--border-color)] px-5 py-3.5">
+          <div className="border-t border-[var(--border-color)] px-4 py-3.5 pb-[calc(0.875rem+env(safe-area-inset-bottom))] sm:px-5 sm:pb-3.5">
             {footer}
           </div>
         )}

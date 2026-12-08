@@ -1,4 +1,4 @@
-export type DataSourceMode = 'supabase' | 'firebase_bridge' | 'fallback';
+export type DataSourceMode = 'neon' | 'firebase_bridge' | 'fallback';
 
 export interface GudangItem {
   id?: string;
@@ -41,7 +41,9 @@ export interface UpdateTimestamps {
 
 export interface StockDataset {
   source: DataSourceMode;
-  supabaseConfigured: boolean;
+  databaseConfigured: boolean;
+  authConfigured: boolean;
+  storageConfigured: boolean;
   gudangSummary: GudangItem[];
   canvasserProducts: CanvasserProductGroup[];
   gudangSerialNumbers: Record<string, SerialNumberItem[]>;
@@ -71,6 +73,38 @@ export interface StockOpnameRecord {
   items: StockOpnameItem[];
 }
 
+export type PaymentStatus = 'belum_upload' | 'sudah_upload';
+
+export interface PaymentRecord {
+  id: string;
+  kode: string;
+  rowNo: number | null;
+  date: string; // YYYY-MM-DD (Last Update)
+  spv: string;
+  canvasserId: string;
+  canvasserName: string;
+  productId: string;
+  productName: string;
+  totalProduct: number;
+  metode: string; // Transfer Bank, Tunai, QRIS, Giro
+  nominal: number; // Total Payment
+  status: PaymentStatus;
+  senderName: string;
+  transferDate: string | null; // YYYY-MM-DD
+  catatan: string;
+  importKey?: string | null;
+  sourceFileId?: string | null;
+  sourceFileName?: string;
+  resiKey: string | null;
+  resiFilename: string | null;
+  resiMimeType: string | null;
+  resiSize: number | null;
+  resiStorage: 's3' | 'local' | null;
+  createdByName: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface SyncCanvasserRawItem {
   canvasser: string;
   nama: string;
@@ -82,9 +116,87 @@ export interface SyncCanvasserRawItem {
   alokasi?: string;
 }
 
+export interface SyncPaymentRawItem {
+  rowNo?: number;
+  date: string; // YYYY-MM-DD
+  spv?: string;
+  canvasserId: string;
+  canvasserName: string;
+  productId: string;
+  productName: string;
+  totalProduct: number;
+  nominal: number;
+  metode?: string;
+  catatan?: string;
+}
+
+export interface SyncOpnameRawItem {
+  kode?: string;
+  date: string; // YYYY-MM-DD
+  location: string;
+  productName: string;
+  system: number;
+  physical: number;
+  note?: string;
+}
+
+export type SyncMode = 'upsert' | 'replace';
+
+export type DetectedExcelCategory =
+  | 'payment'
+  | 'stok'
+  | 'canvasser'
+  | 'opname'
+  | 'master';
+
 export interface SyncPayload {
   source: 'google_sheets' | 'excel_upload' | 'firebase_bridge' | 'manual';
+  mode?: SyncMode;
   lastUpdate?: string;
+  fileName?: string;
+  fileSize?: number;
+  detectedCategory?: DetectedExcelCategory;
+  detectionReason?: string;
   gudang: GudangItem[];
   canvasserItems: SyncCanvasserRawItem[];
+  payments?: SyncPaymentRawItem[];
+  opnameItems?: SyncOpnameRawItem[];
+  detectedSheets?: string[];
+  warnings?: string[];
+}
+
+export interface SyncLogEntry {
+  id: string;
+  source: string;
+  fileName: string;
+  fileSize: number;
+  syncMode: string;
+  detectedSheets: string;
+  lastUpdateLabel: string | null;
+  gudangCount: number;
+  canvasserItemsCount: number;
+  paymentsCount: number;
+  opnameCount: number;
+  uploadedBy: string;
+  status: string;
+  message: string | null;
+  createdAt: string;
+}
+
+export interface ExcelUploadFile {
+  id: string;
+  fileKey: string;
+  fileName: string;
+  fileSize: number;
+  detectedSheets: string;
+  paymentsCount: number;
+  gudangCount: number;
+  canvasserItemsCount: number;
+  opnameCount: number;
+  uploadedResiCount?: number;
+  totalPaymentNominal?: number;
+  uploadedBy: string;
+  uploadCount: number;
+  createdAt: string;
+  updatedAt: string;
 }

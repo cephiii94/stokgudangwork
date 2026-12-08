@@ -1,0 +1,2116 @@
+'use client';
+
+import React, { useMemo, useState } from 'react';
+import Link from 'next/link';
+import {
+  ShieldCheck,
+  UploadCloud,
+  FileSpreadsheet,
+  Download,
+  Search,
+  CheckCircle2,
+  Clock,
+  AlertTriangle,
+  ReceiptText,
+  Warehouse,
+  Users,
+  ClipboardList,
+  Layers,
+  History,
+  ExternalLink,
+  Trash2,
+  X,
+  Lock,
+  Eye,
+  FolderOpen,
+  RefreshCw,
+} from 'lucide-react';
+import { useQueryClient } from '@tanstack/react-query';
+import { AppShell } from '@/components/app-shell';
+import { useToast } from '@/components/providers';
+import {
+  useAdminExcelFiles,
+  useAdminSyncLogs,
+  useAuthStatus,
+  useDeleteExcelFile,
+} from '@/hooks/use-auth-status';
+import { useDeletePayment, usePayments } from '@/hooks/use-payments';
+import { useStockDataset, useStockOpnames } from '@/hooks/use-stock';
+import {
+  downloadExcelTemplate,
+  downloadPaymentExcelTemplate,
+  exportAllDataToExcel,
+  exportCanvasserToExcel,
+  exportGudangToExcel,
+  exportOpnameToExcel,
+  exportPaymentsToExcel,
+  parseExcelOrCsvFile,
+} from '@/lib/excel';
+import { cn, formatNumber, formatRupiah } from '@/lib/utils';
+import type { SyncMode, SyncPayload } from '@/types/stock';
+
+type AdminTab =
+  | 'all'
+  | 'payment'
+  | 'gudang'
+  | 'canvasser'
+  | 'opname'
+  | 'logs';
+
+const TAB_CONFIG: Array<{
+  id: AdminTab;
+  label: string;
+  icon: typeof Layers;
+}> = [
+  { id: 'logs', label: 'File Excel Root', icon: FolderOpen },
+  { id: 'payment', label: 'Payment & Resi', icon: ReceiptText },
+  { id: 'gudang', label: 'Stok Gudang', icon: Warehouse },
+  { id: 'canvasser', label: 'SN Canvasser', icon: Users },
+  { id: 'opname', label: 'Rekap SO', icon: ClipboardList },
+  { id: 'all', label: 'Semua Data', icon: Layers },
+];
+
+const CATEGORY_BADGE_MAP: Record<string, { label: string; cls: string }> = {
+  payment: {
+    label: 'DATA PAYMENT',
+    cls: 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300',
+  },
+  opname: {
+    label: 'DATA REKAP SO',
+    cls: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300',
+  },
+  stok: {
+    label: 'DATA STOK',
+    cls: 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300',
+  },
+  canvasser: {
+    label: 'DATA SN CANVASSER',
+    cls: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300',
+  },
+  master: {
+    label: 'MASTER ALL-IN-ONE',
+    cls: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200',
+  },
+};
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '-';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export default function AdminDataPage() {
+  const { showToast } = useToast();
+  const queryClient = useQueryClient();
+
+  const { data: authStatus, isLoading: authLoading } = useAuthStatus();
+  const isAdmin =
+    !authStatus?.authConfigured || authStatus?.user?.role === 'admin';
+
+  const { data: stockData, isLoading: stockLoading } = useStockDataset();
+  const { data: paymentData, isLoading: paymentLoading } = usePayments({});
+  const { data: opnameData, isLoading: opnameLoading } = useStockOpnames({});
+  const { data: excelFilesData } = useAdminExcelFiles(Boolean(isAdmin));
+  const { data: logData } = useAdminSyncLogs(Boolean(isAdmin));
+  const deletePaymentMutation = useDeletePayment();
+  const deleteExcelFileMutation = useDeleteExcelFile();
+
+  const [activeTab, setActiveTab] = useState<AdminTab>('logs');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedFileId, setSelectedFileId] = useState<string>('All');
+  const [paymentSpvFilter, setPaymentSpvFilter] = useState('All');
+  const [paymentStatusFilter, setPaymentStatusFilter] = useState<
+    'All' | 'belum_upload' | 'sudah_upload'
+  >('All');
+
+  // Upload staging state
+  const [stagedPayload, setStagedPayload] = useState<SyncPayload | null>(null);
+  const [stagedFileName, setStagedFileName] = useState('');
+  const [stagedFileSize, setStagedFileSize] = useState(0);
+  const [syncMode, setSyncMode] = useState<SyncMode>('upsert');
+  const [submitting, setSubmitting] = useState(false);
+  const [logSearchQuery, setLogSearchQuery] = useState('');
+
+  const payments = useMemo(
+    () => paymentData?.records ?? [],
+    [paymentData?.records]
+  );
+  const gudangSummary = useMemo(
+    () => stockData?.gudangSummary ?? [],
+    [stockData?.gudangSummary]
+  );
+  const canvasserProducts = useMemo(
+    () => stockData?.canvasserProducts ?? [],
+    [stockData?.canvasserProducts]
+  );
+  const opnames = useMemo(
+    () => opnameData?.records ?? [],
+    [opnameData?.records]
+  );
+  const excelFiles = useMemo(
+    () => excelFilesData?.files ?? [],
+    [excelFilesData?.files]
+  );
+  const syncLogs = useMemo(() => logData?.logs ?? [], [logData?.logs]);
+
+  const existingMatchingFile = useMemo(() => {
+    const key = stagedFileName.trim().toLowerCase();
+    if (!key) return null;
+    return excelFiles.find((f) => f.fileKey === key) ?? null;
+  }, [excelFiles, stagedFileName]);
+
+  const selectedFileRecord = useMemo(
+    () => excelFiles.find((f) => f.id === selectedFileId) ?? null,
+    [excelFiles, selectedFileId]
+  );
+
+  const kpi = useMemo(() => {
+    const totalPaymentRp = payments.reduce((sum, r) => sum + r.nominal, 0);
+    const totalPaymentQty = payments.reduce((sum, r) => sum + r.totalProduct, 0);
+    const uploadedCount = payments.filter(
+      (r) => r.status === 'sudah_upload'
+    ).length;
+    const notUploadedCount = payments.length - uploadedCount;
+
+    const totalGudangStok = gudangSummary.reduce((sum, g) => sum + g.stok, 0);
+    const totalSn = canvasserProducts.reduce(
+      (sum, g) => sum + g.items.length,
+      0
+    );
+    const totalCanvasser = new Set(canvasserProducts.map((g) => g.canvasser))
+      .size;
+    const opnamePerluCek = opnames.filter(
+      (o) => o.status === 'perlu_cek'
+    ).length;
+
+    return {
+      totalPaymentRp,
+      totalPaymentQty,
+      uploadedCount,
+      notUploadedCount,
+      totalGudangStok,
+      totalSn,
+      totalCanvasser,
+      opnamePerluCek,
+    };
+  }, [payments, gudangSummary, canvasserProducts, opnames]);
+
+  const spvOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of payments) {
+      if (p.spv) set.add(p.spv);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [payments]);
+
+  const filteredPayments = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return payments.filter((p) => {
+      if (selectedFileId !== 'All' && p.sourceFileId !== selectedFileId) {
+        return false;
+      }
+      if (paymentSpvFilter !== 'All' && p.spv !== paymentSpvFilter) {
+        return false;
+      }
+      if (
+        paymentStatusFilter !== 'All' &&
+        p.status !== paymentStatusFilter
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        p.spv.toLowerCase().includes(q) ||
+        (p.sourceFileName ?? '').toLowerCase().includes(q) ||
+        p.canvasserName.toLowerCase().includes(q) ||
+        p.canvasserId.toLowerCase().includes(q) ||
+        p.productName.toLowerCase().includes(q) ||
+        p.productId.toLowerCase().includes(q) ||
+        p.kode.toLowerCase().includes(q) ||
+        p.date.includes(q)
+      );
+    });
+  }, [
+    payments,
+    searchQuery,
+    selectedFileId,
+    paymentSpvFilter,
+    paymentStatusFilter,
+  ]);
+
+  const filteredGudang = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return gudangSummary;
+    return gudangSummary.filter(
+      (g) =>
+        g.nama.toLowerCase().includes(q) ||
+        g.provider.toLowerCase().includes(q) ||
+        g.jenis.toLowerCase().includes(q)
+    );
+  }, [gudangSummary, searchQuery]);
+
+  const filteredCanvasser = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return canvasserProducts;
+    return canvasserProducts.filter(
+      (c) =>
+        c.canvasser.toLowerCase().includes(q) ||
+        c.nama.toLowerCase().includes(q) ||
+        c.provider.toLowerCase().includes(q)
+    );
+  }, [canvasserProducts, searchQuery]);
+
+  const filteredOpnames = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return opnames;
+    return opnames.filter(
+      (o) =>
+        o.kode.toLowerCase().includes(q) ||
+        o.location.toLowerCase().includes(q) ||
+        o.date.includes(q)
+    );
+  }, [opnames, searchQuery]);
+
+  const filteredSyncLogs = useMemo(() => {
+    const q = logSearchQuery.trim().toLowerCase();
+    if (!q) return syncLogs;
+    return syncLogs.filter(
+      (log) =>
+        log.fileName.toLowerCase().includes(q) ||
+        log.detectedSheets.toLowerCase().includes(q) ||
+        log.uploadedBy.toLowerCase().includes(q) ||
+        (log.message ?? '').toLowerCase().includes(q) ||
+        log.source.toLowerCase().includes(q)
+    );
+  }, [syncLogs, logSearchQuery]);
+
+  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const payload = await parseExcelOrCsvFile(file, 'auto');
+      const totalRows =
+        payload.gudang.length +
+        payload.canvasserItems.length +
+        (payload.payments?.length ?? 0) +
+        (payload.opnameItems?.length ?? 0);
+
+      if (totalRows === 0) {
+        showToast(
+          'Tidak ada baris valid yang terbaca. Pastikan header kolom Excel sesuai template.',
+          'warning'
+        );
+        return;
+      }
+
+      setStagedPayload(payload);
+      setStagedFileName(file.name);
+      setStagedFileSize(file.size);
+      const catBadge =
+        CATEGORY_BADGE_MAP[payload.detectedCategory ?? 'master']?.label ??
+        'EXCEL';
+      showToast(
+        `File "${file.name}" dikenali sebagai ${catBadge} (${totalRows} baris siap ditinjau).`,
+        'info'
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Gagal membaca file Excel/CSV.',
+        'error'
+      );
+    }
+  };
+
+  const handleCommitSync = async () => {
+    if (!stagedPayload) return;
+
+    if (syncMode === 'replace') {
+      const ok = window.confirm(
+        'Mode REPLACE akan mengganti data lama yang tidak ada di file Excel baru (file resi pada baris yang cocok tetap aman). Lanjutkan?'
+      );
+      if (!ok) return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await fetch('/api/sync/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...stagedPayload,
+          mode: syncMode,
+          fileName: stagedFileName,
+          fileSize: stagedFileSize,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Gagal menyimpan data Excel.');
+
+      showToast(json.message || 'Data berhasil diperbarui!', 'success');
+      setStagedPayload(null);
+      setStagedFileName('');
+      setStagedFileSize(0);
+
+      // Refresh semua modul secara otomatis
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['payments'] }),
+        queryClient.invalidateQueries({ queryKey: ['stock-dataset'] }),
+        queryClient.invalidateQueries({ queryKey: ['stock-opnames'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin-excel-files'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin-sync-logs'] }),
+      ]);
+      if (json.rootFile?.id) {
+        setSelectedFileId(json.rootFile.id);
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Terjadi kesalahan saat sync.',
+        'error'
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDeletePaymentRow = async (id: string, label: string) => {
+    const ok = window.confirm(`Hapus baris payment ${label}?`);
+    if (!ok) return;
+    try {
+      await deletePaymentMutation.mutateAsync(id);
+      await queryClient.invalidateQueries({ queryKey: ['admin-excel-files'] });
+      showToast(`Baris payment ${label} dihapus.`, 'success');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Gagal menghapus payment.',
+        'error'
+      );
+    }
+  };
+
+  const handleDeleteExcelFile = async (
+    id: string,
+    fileName: string,
+    paymentsCount: number
+  ) => {
+    const ok = window.confirm(
+      `Hapus file Excel "${fileName}" beserta seluruh ${paymentsCount} data payment di dalamnya?\n\nData dari file ini akan langsung hilang dari menu Payment & Admin.`
+    );
+    if (!ok) return;
+    try {
+      const res = await deleteExcelFileMutation.mutateAsync(id);
+      if (selectedFileId === id) {
+        setSelectedFileId('All');
+      }
+      showToast(res.message, 'success');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Gagal menghapus file Excel.',
+        'error'
+      );
+    }
+  };
+
+  if (!authLoading && !isAdmin) {
+    return (
+      <AppShell
+        title="Admin Data Center"
+        subtitle="Halaman khusus administrator untuk pengelolaan sumber data master"
+      >
+        <div className="surface-card mx-auto max-w-lg p-8 text-center">
+          <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-rose-100 text-rose-600 dark:bg-rose-900/40 dark:text-rose-300">
+            <Lock className="h-6 w-6" />
+          </div>
+          <h3 className="text-lg font-bold text-[var(--text-primary)]">
+            Akses Khusus Admin
+          </h3>
+          <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+            Akun Anda saat ini login sebagai{' '}
+            <strong>{authStatus?.user?.role ?? 'guest'}</strong>. Hanya akun
+            dengan role <strong>admin</strong> yang dapat mengakses pusat upload
+            Excel dan manajemen sumber data.
+          </p>
+          <Link
+            href="/"
+            className="mt-5 inline-flex items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] px-4 py-2 text-xs font-semibold text-white"
+          >
+            Kembali ke Beranda
+          </Link>
+        </div>
+      </AppShell>
+    );
+  }
+
+  return (
+    <AppShell
+      title="Admin Data Center"
+      subtitle="Sumber data detail terpusat — upload Excel per tab atau multi-sheet, otomatis ter-update ke Payment, Stok Gudang, Canvasser & Rekap SO"
+    >
+      {/* Top Admin Status & Quick Export/Template Bar */}
+      <section className="mb-4 flex flex-col gap-2.5 rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-3 text-xs md:mb-5 md:flex-row md:flex-wrap md:items-center md:justify-between md:px-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-100 px-2.5 py-1 font-semibold text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300">
+            <ShieldCheck className="h-3.5 w-3.5" />
+            Khusus Admin
+          </span>
+          <span className="truncate text-[11px] text-[var(--text-secondary)] md:text-xs">
+            {authStatus?.user?.email
+              ? `${authStatus.user.name} (${authStatus.user.email})`
+              : 'Mode Dev / Bridge'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
+          <button
+            type="button"
+            onClick={downloadPaymentExcelTemplate}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-2.5 py-2 font-semibold text-[var(--text-primary)] transition hover:border-[var(--brand-primary)] sm:px-3 sm:py-1.5"
+          >
+            <Download className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+            <span className="truncate">Template Pay</span>
+          </button>
+          <button
+            type="button"
+            onClick={downloadExcelTemplate}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-2.5 py-2 font-semibold text-[var(--text-primary)] transition hover:border-[var(--brand-primary)] sm:px-3 sm:py-1.5"
+          >
+            <Download className="h-3.5 w-3.5 shrink-0 text-[var(--brand-primary)]" />
+            <span className="truncate">Template Master</span>
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              exportAllDataToExcel({
+                payments,
+                gudang: gudangSummary,
+                canvasserProducts,
+                opnames,
+              })
+            }
+            className="col-span-2 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--brand-primary)] px-3 py-2 font-semibold text-white transition hover:bg-[var(--brand-primary-dark)] sm:col-span-1 sm:py-1.5"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" />
+            <span>Export Semua Data (.xlsx)</span>
+          </button>
+        </div>
+      </section>
+
+      {/* KPI Summary Cards (2x2 compact di mobile, 4 kolom di desktop) */}
+      <section className="mb-4 grid grid-cols-2 gap-2.5 md:mb-6 md:gap-4 lg:grid-cols-4">
+        <button
+          type="button"
+          onClick={() => setActiveTab('payment')}
+          className={cn(
+            'surface-card p-3 text-left transition hover:border-[var(--brand-primary)] md:p-4',
+            activeTab === 'payment' && 'ring-2 ring-[var(--brand-primary)]/40'
+          )}
+        >
+          <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)] md:text-xs">
+            <span>Data Payment</span>
+            <ReceiptText className="h-3.5 w-3.5 text-[var(--brand-primary)] md:h-4 md:w-4" />
+          </div>
+          <p className="mt-1 truncate text-base font-bold text-[var(--text-primary)] md:mt-1.5 md:text-lg">
+            {formatRupiah(kpi.totalPaymentRp)}
+          </p>
+          <p className="mt-0.5 text-[10px] text-[var(--text-muted)] md:mt-1 md:text-[11px]">
+            {payments.length} baris •{' '}
+            <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+              {kpi.uploadedCount} Sudah
+            </span>{' '}
+            / {kpi.notUploadedCount} Belum
+          </p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('gudang')}
+          className={cn(
+            'surface-card p-3 text-left transition hover:border-[var(--brand-primary)] md:p-4',
+            activeTab === 'gudang' && 'ring-2 ring-[var(--brand-primary)]/40'
+          )}
+        >
+          <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)] md:text-xs">
+            <span>Stok Gudang</span>
+            <Warehouse className="h-3.5 w-3.5 text-blue-600 md:h-4 md:w-4" />
+          </div>
+          <p className="mt-1 text-base font-bold text-[var(--text-primary)] md:mt-1.5 md:text-lg">
+            {formatNumber(kpi.totalGudangStok)} pcs
+          </p>
+          <p className="mt-0.5 text-[10px] text-[var(--text-muted)] md:mt-1 md:text-[11px]">
+            {gudangSummary.length} SKU produk
+          </p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('canvasser')}
+          className={cn(
+            'surface-card p-3 text-left transition hover:border-[var(--brand-primary)] md:p-4',
+            activeTab === 'canvasser' && 'ring-2 ring-[var(--brand-primary)]/40'
+          )}
+        >
+          <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)] md:text-xs">
+            <span>SN Canvasser</span>
+            <Users className="h-3.5 w-3.5 text-emerald-600 md:h-4 md:w-4" />
+          </div>
+          <p className="mt-1 text-base font-bold text-[var(--text-primary)] md:mt-1.5 md:text-lg">
+            {formatNumber(kpi.totalSn)} SN
+          </p>
+          <p className="mt-0.5 text-[10px] text-[var(--text-muted)] md:mt-1 md:text-[11px]">
+            {kpi.totalCanvasser} canvasser aktif
+          </p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('opname')}
+          className={cn(
+            'surface-card p-3 text-left transition hover:border-[var(--brand-primary)] md:p-4',
+            activeTab === 'opname' && 'ring-2 ring-[var(--brand-primary)]/40'
+          )}
+        >
+          <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)] md:text-xs">
+            <span>Rekap SO</span>
+            <ClipboardList className="h-3.5 w-3.5 text-amber-600 md:h-4 md:w-4" />
+          </div>
+          <p className="mt-1 text-base font-bold text-[var(--text-primary)] md:mt-1.5 md:text-lg">
+            {opnames.length} Dokumen
+          </p>
+          <p className="mt-0.5 truncate text-[10px] text-[var(--text-muted)] md:mt-1 md:text-[11px]">
+            {kpi.opnamePerluCek > 0
+              ? `${kpi.opnamePerluCek} perlu cek selisih`
+              : 'Semua valid'}
+          </p>
+        </button>
+      </section>
+
+      {/* Navigation Tabs (horizontal scrollable di mobile, wrap di desktop) */}
+      <div className="-mx-4 mb-4 flex gap-2 overflow-x-auto px-4 pb-1.5 md:mx-0 md:mb-5 md:flex-wrap md:overflow-visible md:px-0 md:pb-0">
+        {TAB_CONFIG.map((tab) => {
+          const Icon = tab.icon;
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveTab(tab.id)}
+              className={cn(
+                'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-2 text-xs font-semibold transition md:gap-2 md:px-3.5',
+                active
+                  ? 'border-[var(--brand-primary)] bg-[var(--brand-primary)] text-white shadow-xs'
+                  : 'border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--brand-primary)] hover:text-[var(--text-primary)]'
+              )}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              <span>{tab.label}</span>
+              {tab.id === 'logs' && excelFiles.length > 0 && (
+                <span
+                  className={cn(
+                    'rounded-full px-1.5 py-0.5 text-[10px] font-bold',
+                    active
+                      ? 'bg-white/20 text-white'
+                      : 'bg-[var(--brand-primary)]/10 text-[var(--brand-primary)]'
+                  )}
+                >
+                  {excelFiles.length}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Upload Excel Panel — HANYA tampil di tab File Excel Root */}
+      {activeTab === 'logs' && (
+        <section className="surface-card mb-5 p-4 md:mb-6 md:p-5">
+          <div className="mb-3 flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                Upload File Excel Root (Deteksi Nama File &amp; Header Cerdas)
+              </h3>
+              <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                Upload file Excel di sini sebagai sumber root. Upload ulang dengan nama file sama otomatis <strong>rewrite</strong>; hapus file akan menghapus datanya.
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px] md:text-[11px]">
+                <span className="rounded-lg border border-indigo-200 bg-indigo-50/70 px-2 py-0.5 font-mono font-semibold text-indigo-700 dark:border-indigo-900 dark:bg-indigo-950/40 dark:text-indigo-300">
+                  pay-08.12.26.xlsx → Payment
+                </span>
+                <span className="rounded-lg border border-amber-200 bg-amber-50/70 px-2 py-0.5 font-mono font-semibold text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300">
+                  so-12.12.26.xlsx → Rekap SO
+                </span>
+                <span className="rounded-lg border border-blue-200 bg-blue-50/70 px-2 py-0.5 font-mono font-semibold text-blue-700 dark:border-blue-900 dark:bg-blue-950/40 dark:text-blue-300">
+                  stok-12.12.26.xlsx → Stok
+                </span>
+              </div>
+            </div>
+
+            {/* Mode Sync Selector */}
+            <div className="grid grid-cols-2 gap-1 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] p-1 text-xs md:flex md:shrink-0 md:items-center md:gap-2">
+              <button
+                type="button"
+                onClick={() => setSyncMode('upsert')}
+                className={cn(
+                  'rounded-lg px-2.5 py-1.5 font-semibold transition md:py-1',
+                  syncMode === 'upsert'
+                    ? 'bg-[var(--brand-primary)] text-white'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                )}
+                title="Update baris yang cocok & tambah baris baru"
+              >
+                Upsert (Aman)
+              </button>
+              <button
+                type="button"
+                onClick={() => setSyncMode('replace')}
+                className={cn(
+                  'rounded-lg px-2.5 py-1.5 font-semibold transition md:py-1',
+                  syncMode === 'replace'
+                    ? 'bg-amber-600 text-white'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                )}
+                title="Sinkron penuh sesuai Excel terbaru"
+              >
+                Replace Penuh
+              </button>
+            </div>
+          </div>
+
+          <label className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[var(--border-color)] bg-[var(--bg-page)] px-4 py-6 text-center transition hover:border-[var(--brand-primary)] md:px-6 md:py-7">
+            <UploadCloud className="mb-2 h-8 w-8 text-[var(--brand-primary)]" />
+            <span className="break-all text-xs font-semibold text-[var(--text-primary)] sm:text-sm">
+              {stagedFileName
+                ? `File terpilih: ${stagedFileName} (klik untuk ganti)`
+                : 'Klik untuk pilih file Excel (.xlsx / .xls / .csv)'}
+            </span>
+            <span className="mt-1 text-[11px] text-[var(--text-muted)] md:text-xs">
+              Deteksi otomatis prefix (pay- / so- / stok-) &amp; header kolom
+            </span>
+            <input
+              type="file"
+              accept=".xlsx,.xls,.csv"
+              onChange={handleFileSelect}
+              className="hidden"
+            />
+          </label>
+
+          {/* Staging Preview & Validation Box */}
+          {stagedPayload && (
+            <div className="mt-4 rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4 dark:border-emerald-900/60 dark:bg-emerald-950/20">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                  <span className="text-xs font-bold text-[var(--text-primary)]">
+                    Preview Import Siap Disimpan ({stagedFileName})
+                  </span>
+                  <span
+                    className={cn(
+                      'rounded-full px-2.5 py-0.5 text-[10px] font-bold',
+                      CATEGORY_BADGE_MAP[
+                        stagedPayload.detectedCategory ?? 'master'
+                      ]?.cls ?? 'bg-slate-100 text-slate-700'
+                    )}
+                  >
+                    {CATEGORY_BADGE_MAP[
+                      stagedPayload.detectedCategory ?? 'master'
+                    ]?.label ?? 'EXCEL'}
+                  </span>
+                  {stagedPayload.detectionReason && (
+                    <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                      {stagedPayload.detectionReason}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStagedPayload(null);
+                    setStagedFileName('');
+                    setStagedFileSize(0);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-rose-50 hover:text-rose-600"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Batal
+                </button>
+              </div>
+
+              {stagedPayload.detectedSheets &&
+                stagedPayload.detectedSheets.length > 0 && (
+                  <p className="mt-1.5 text-[11px] text-[var(--text-secondary)]">
+                    Sheet terdeteksi:{' '}
+                    <strong>{stagedPayload.detectedSheets.join(', ')}</strong>
+                  </p>
+                )}
+
+              {existingMatchingFile && (
+                <div className="mt-3 flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200">
+                  <RefreshCw className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                  <div>
+                    <p className="font-bold">
+                      Nama file sama terdeteksi ({existingMatchingFile.fileName}) — Mode REWRITE Otomatis
+                    </p>
+                    <p className="mt-0.5 opacity-90">
+                      Menyimpan akan <strong>menimpa (rewrite)</strong> seluruh
+                      data dari file ini sesuai isi Excel terbaru (bukti resi
+                      yang sudah ter-upload pada baris yang cocok tetap aman,
+                      dan data dari file Excel lain tidak terganggu).
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                <div className="rounded-xl bg-[var(--bg-surface)] p-2.5 text-center">
+                  <p className="text-base font-bold text-[var(--brand-primary)]">
+                    {stagedPayload.payments?.length ?? 0}
+                  </p>
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    Baris Payment
+                  </p>
+                </div>
+                <div className="rounded-xl bg-[var(--bg-surface)] p-2.5 text-center">
+                  <p className="text-base font-bold text-blue-600">
+                    {stagedPayload.gudang.length}
+                  </p>
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    Produk Gudang
+                  </p>
+                </div>
+                <div className="rounded-xl bg-[var(--bg-surface)] p-2.5 text-center">
+                  <p className="text-base font-bold text-emerald-600">
+                    {stagedPayload.canvasserItems.length}
+                  </p>
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    SN Canvasser
+                  </p>
+                </div>
+                <div className="rounded-xl bg-[var(--bg-surface)] p-2.5 text-center">
+                  <p className="text-base font-bold text-amber-600">
+                    {stagedPayload.opnameItems?.length ?? 0}
+                  </p>
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    Baris Rekap SO
+                  </p>
+                </div>
+              </div>
+
+              {stagedPayload.warnings && stagedPayload.warnings.length > 0 && (
+                <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300">
+                  <div className="flex items-center gap-1.5 font-semibold">
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                    Catatan Validasi:
+                  </div>
+                  <ul className="mt-1 list-disc pl-5">
+                    {stagedPayload.warnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* Preview Data khusus Payment (Cards di Mobile, Table di Desktop) */}
+              {stagedPayload.payments && stagedPayload.payments.length > 0 && (
+                <div className="mt-3 overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-color)] px-3 py-2 text-[11px]">
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      Preview Payment ({stagedPayload.payments.length} baris)
+                    </span>
+                    <span className="font-semibold text-[var(--brand-primary)]">
+                      Total:{' '}
+                      {formatRupiah(
+                        stagedPayload.payments.reduce(
+                          (s, r) => s + r.nominal,
+                          0
+                        )
+                      )}
+                    </span>
+                  </div>
+
+                  {/* Mobile Preview List */}
+                  <div className="divide-y divide-[var(--border-color)] md:hidden">
+                    {stagedPayload.payments.slice(0, 5).map((row, idx) => (
+                      <div key={idx} className="space-y-1 p-3 text-xs">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="truncate font-bold text-[var(--text-primary)]">
+                              #{row.rowNo ?? idx + 1} {row.canvasserName}
+                            </p>
+                            <p className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                              {row.canvasserId || '-'} • {row.date}
+                              {row.spv ? ` • SPV: ${row.spv}` : ''}
+                            </p>
+                          </div>
+                          <span className="shrink-0 font-bold text-emerald-700 dark:text-emerald-400">
+                            {formatRupiah(row.nominal)}
+                          </span>
+                        </div>
+                        <p className="truncate text-[11px] text-[var(--text-secondary)]">
+                          {row.productName || '-'} ({formatNumber(row.totalProduct)} pcs)
+                        </p>
+                      </div>
+                    ))}
+                    {stagedPayload.payments.length > 5 && (
+                      <p className="px-3 py-2 text-center text-[11px] text-[var(--text-muted)]">
+                        +{stagedPayload.payments.length - 5} baris lainnya siap disimpan
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Desktop Preview Table */}
+                  <div className="hidden overflow-x-auto md:block">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-[var(--border-color)] bg-[var(--bg-page)]/70 text-[10px] uppercase text-[var(--text-secondary)]">
+                          <th className="px-3 py-2">Nomor</th>
+                          <th className="px-3 py-2">Last Update</th>
+                          <th className="px-3 py-2">SPV</th>
+                          <th className="px-3 py-2">Canvasser ID</th>
+                          <th className="px-3 py-2">Canvasser Name</th>
+                          <th className="px-3 py-2">Product ID</th>
+                          <th className="px-3 py-2">Product Name</th>
+                          <th className="px-3 py-2 text-right">Total Product</th>
+                          <th className="px-3 py-2 text-right">Total Payment</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--border-color)]">
+                        {stagedPayload.payments.slice(0, 10).map((row, idx) => (
+                          <tr key={idx}>
+                            <td className="px-3 py-1.5 text-[var(--text-muted)]">
+                              {row.rowNo ?? idx + 1}
+                            </td>
+                            <td className="px-3 py-1.5 font-mono text-[11px]">
+                              {row.date}
+                            </td>
+                            <td className="px-3 py-1.5 font-medium text-[var(--text-secondary)]">
+                              {row.spv || '-'}
+                            </td>
+                            <td className="px-3 py-1.5 font-mono text-[11px] text-[var(--brand-primary)]">
+                              {row.canvasserId || '-'}
+                            </td>
+                            <td className="px-3 py-1.5 font-medium">
+                              {row.canvasserName}
+                            </td>
+                            <td className="px-3 py-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                              {row.productId || '-'}
+                            </td>
+                            <td className="px-3 py-1.5">
+                              {row.productName || '-'}
+                            </td>
+                            <td className="px-3 py-1.5 text-right font-semibold">
+                              {formatNumber(row.totalProduct)}
+                            </td>
+                            <td className="px-3 py-1.5 text-right font-semibold text-emerald-700 dark:text-emerald-400">
+                              {formatRupiah(row.nominal)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={handleCommitSync}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--brand-primary)] px-5 py-2.5 text-xs font-semibold text-white shadow-xs transition hover:bg-[var(--brand-primary-dark)] disabled:opacity-50 sm:w-auto"
+                >
+                  <UploadCloud className="h-4 w-4" />
+                  <span>
+                    {submitting
+                      ? 'Menyimpan & Menyinkronkan...'
+                      : existingMatchingFile
+                      ? 'Timpa (Rewrite) File & Update Database'
+                      : 'Simpan File & Update ke Database'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Search & Filter Toolbar for Live Data Tables (Mobile-friendly stack, Desktop inline) */}
+      {activeTab !== 'logs' && (
+        <div className="mb-4 flex flex-col gap-2.5 md:flex-row md:flex-wrap md:items-center md:justify-between md:gap-3">
+          <div className="relative w-full md:max-w-md md:flex-1">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Cari SPV, Canvasser ID, Nama, Product ID, Produk..."
+              className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] py-2.5 pl-9 pr-3 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)] md:py-2"
+            />
+          </div>
+
+          {(activeTab === 'payment' || activeTab === 'all') && (
+            <div className="grid grid-cols-2 gap-2 md:flex md:flex-wrap md:items-center">
+              {excelFiles.length > 0 && (
+                <select
+                  value={selectedFileId}
+                  onChange={(e) => setSelectedFileId(e.target.value)}
+                  className="col-span-2 w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)] md:col-span-1 md:w-auto md:max-w-[220px]"
+                >
+                  <option value="All">Semua File Excel</option>
+                  {excelFiles.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.fileName} ({f.paymentsCount})
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <select
+                value={paymentSpvFilter}
+                onChange={(e) => setPaymentSpvFilter(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)] md:w-auto"
+              >
+                <option value="All">Semua SPV</option>
+                {spvOptions.map((spv) => (
+                  <option key={spv} value={spv}>
+                    {spv}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={paymentStatusFilter}
+                onChange={(e) =>
+                  setPaymentStatusFilter(
+                    e.target.value as 'All' | 'belum_upload' | 'sudah_upload'
+                  )
+                }
+                className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)] md:w-auto"
+              >
+                <option value="All">Semua Status</option>
+                <option value="belum_upload">Belum Upload</option>
+                <option value="sudah_upload">Sudah Upload</option>
+              </select>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('logs')}
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--brand-primary)] px-3.5 py-2.5 text-xs font-semibold text-white transition hover:bg-[var(--brand-primary-dark)] md:w-auto md:py-2"
+          >
+            <UploadCloud className="h-3.5 w-3.5" />
+            <span>Upload di File Excel Root</span>
+          </button>
+        </div>
+      )}
+
+      {/* ============================================================
+          TAB: PAYMENT (atau tampil juga di tab ALL)
+         ============================================================ */}
+      {(activeTab === 'payment' || activeTab === 'all') && (
+        <section className="surface-card mb-6 overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-color)] px-5 py-3.5">
+            <div>
+              <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                Sumber Data Detail: Payment &amp; Resi ({filteredPayments.length})
+              </h3>
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                {selectedFileRecord
+                  ? `Menampilkan data khusus dari file "${selectedFileRecord.fileName}"`
+                  : 'Data di sini langsung tersinkron ke halaman Payment & Upload Resi'}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => exportPaymentsToExcel(filteredPayments)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-color)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--brand-primary)]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Export Excel
+              </button>
+              <Link
+                href="/payment"
+                className="inline-flex items-center gap-1 rounded-xl bg-[var(--brand-primary)]/10 px-3 py-1.5 text-xs font-semibold text-[var(--brand-primary)] hover:bg-[var(--brand-primary)] hover:text-white"
+              >
+                <span>Buka Menu Payment</span>
+                <ExternalLink className="h-3 w-3" />
+              </Link>
+            </div>
+          </div>
+
+          {/* Mobile Card List: Payment Detail */}
+          <div className="divide-y divide-[var(--border-color)] md:hidden">
+            {paymentLoading ? (
+              <p className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+                Memuat sumber data payment...
+              </p>
+            ) : filteredPayments.length === 0 ? (
+              <p className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+                Belum ada data payment. Upload file Excel di tab File Excel Root.
+              </p>
+            ) : (
+              filteredPayments.map((rec, idx) => (
+                <div key={rec.id} className="space-y-2 p-3.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[11px]">
+                      <span className="rounded-md bg-[var(--bg-page)] px-2 py-0.5 font-mono font-bold text-[var(--text-secondary)]">
+                        #{rec.rowNo ?? idx + 1}
+                      </span>
+                      <span className="font-mono text-[var(--text-muted)]">
+                        {rec.date}
+                      </span>
+                    </div>
+                    {rec.status === 'sudah_upload' ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">
+                        <CheckCircle2 className="h-3 w-3" />
+                        Sudah Upload
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
+                        <Clock className="h-3 w-3" />
+                        Belum Upload
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-bold text-[var(--text-primary)]">
+                        {rec.canvasserName}
+                      </p>
+                      <p className="font-mono text-[10px] text-[var(--brand-primary)]">
+                        {rec.canvasserId || '-'}
+                        {rec.spv ? ` • SPV: ${rec.spv}` : ''}
+                      </p>
+                    </div>
+                    <p className="shrink-0 text-sm font-extrabold text-[var(--text-primary)]">
+                      {formatRupiah(rec.nominal)}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 rounded-xl bg-[var(--bg-page)] px-3 py-2">
+                    <div className="min-w-0">
+                      <p className="truncate font-medium text-[var(--text-primary)]">
+                        {rec.productName || '-'}
+                      </p>
+                      <p className="font-mono text-[10px] text-[var(--text-muted)]">
+                        ID: {rec.productId || '-'} • Qty:{' '}
+                        <strong>{formatNumber(rec.totalProduct)}</strong>
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleDeletePaymentRow(
+                          rec.id,
+                          `${rec.canvasserName} (${rec.productName || rec.kode})`
+                        )
+                      }
+                      className="shrink-0 rounded-lg border border-rose-200 bg-rose-50/70 p-2 text-rose-600 dark:border-rose-900 dark:bg-rose-950/40"
+                      title="Hapus baris"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  {(rec.senderName || rec.transferDate) && (
+                    <p className="text-[10px] text-emerald-700 dark:text-emerald-300">
+                      Pengirim: <strong>{rec.senderName || '-'}</strong>
+                      {rec.transferDate ? ` • Tgl TF: ${rec.transferDate}` : ''}
+                    </p>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+
+          {/* Desktop Table: Payment Detail */}
+          <div className="hidden overflow-x-auto md:block">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-[var(--border-color)] bg-[var(--bg-page)]/60 text-[11px] uppercase text-[var(--text-secondary)]">
+                  <th className="px-4 py-2.5">Nomor</th>
+                  <th className="px-3 py-2.5">Last Update</th>
+                  <th className="px-3 py-2.5">SPV</th>
+                  <th className="px-3 py-2.5">Canvasser ID</th>
+                  <th className="px-3 py-2.5">Canvasser Name</th>
+                  <th className="px-3 py-2.5">Product ID</th>
+                  <th className="px-3 py-2.5">Product Name</th>
+                  <th className="px-3 py-2.5 text-right">Total Product</th>
+                  <th className="px-3 py-2.5 text-right">Total Payment</th>
+                  <th className="px-3 py-2.5">Status Resi</th>
+                  <th className="px-4 py-2.5 text-right">Aksi</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-color)]">
+                {paymentLoading ? (
+                  <tr>
+                    <td
+                      colSpan={11}
+                      className="px-4 py-8 text-center text-[var(--text-muted)]"
+                    >
+                      Memuat sumber data payment...
+                    </td>
+                  </tr>
+                ) : filteredPayments.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={11}
+                      className="px-4 py-8 text-center text-[var(--text-muted)]"
+                    >
+                      Belum ada data payment. Upload file Excel Payment di atas
+                      untuk mengisi otomatis.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredPayments.map((rec, idx) => (
+                    <tr
+                      key={rec.id}
+                      className="transition hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                    >
+                      <td className="px-4 py-2.5 text-[var(--text-muted)]">
+                        {rec.rowNo ?? idx + 1}
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                        {rec.date}
+                      </td>
+                      <td className="px-3 py-2.5 font-medium text-[var(--text-secondary)]">
+                        {rec.spv || '-'}
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-[11px] font-semibold text-[var(--brand-primary)]">
+                        {rec.canvasserId || '-'}
+                      </td>
+                      <td className="px-3 py-2.5 font-medium text-[var(--text-primary)]">
+                        {rec.canvasserName}
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                        {rec.productId || '-'}
+                      </td>
+                      <td className="px-3 py-2.5 text-[var(--text-primary)]">
+                        {rec.productName || '-'}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-semibold">
+                        {formatNumber(rec.totalProduct)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-semibold text-[var(--text-primary)]">
+                        {formatRupiah(rec.nominal)}
+                      </td>
+                      <td className="px-3 py-2.5">
+                        {rec.status === 'sudah_upload' ? (
+                          <div>
+                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">
+                              <CheckCircle2 className="h-3 w-3" />
+                              Sudah Upload
+                            </span>
+                            {(rec.senderName || rec.transferDate) && (
+                              <p className="mt-0.5 max-w-[160px] truncate text-[10px] text-[var(--text-muted)]">
+                                {rec.senderName || '-'}
+                                {rec.transferDate
+                                  ? ` • ${rec.transferDate}`
+                                  : ''}
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
+                            <Clock className="h-3 w-3" />
+                            Belum Upload
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 text-right">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleDeletePaymentRow(
+                              rec.id,
+                              `${rec.canvasserName} (${rec.productName || rec.kode})`
+                            )
+                          }
+                          className="rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950"
+                          title="Hapus baris"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* ============================================================
+          TAB: STOK GUDANG (atau tampil juga di tab ALL)
+         ============================================================ */}
+      {(activeTab === 'gudang' || activeTab === 'all') && (
+        <section className="surface-card mb-6 overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-color)] px-5 py-3.5">
+            <div>
+              <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                Sumber Data Detail: Stok Gudang ({filteredGudang.length} SKU)
+              </h3>
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                Update otomatis ke Home, Dashboard, dan acuan Stok Sistem di Rekap SO
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => exportGudangToExcel(filteredGudang)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-color)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--brand-primary)]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Export Excel
+              </button>
+              <Link
+                href="/dashboard"
+                className="inline-flex items-center gap-1 rounded-xl bg-[var(--brand-primary)]/10 px-3 py-1.5 text-xs font-semibold text-[var(--brand-primary)] hover:bg-[var(--brand-primary)] hover:text-white"
+              >
+                <span>Buka Dashboard</span>
+                <ExternalLink className="h-3 w-3" />
+              </Link>
+            </div>
+          </div>
+
+          {/* Mobile Card List: Stok Gudang */}
+          <div className="divide-y divide-[var(--border-color)] md:hidden">
+            {stockLoading ? (
+              <p className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+                Memuat stok gudang...
+              </p>
+            ) : filteredGudang.length === 0 ? (
+              <p className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+                Belum ada data stok gudang.
+              </p>
+            ) : (
+              filteredGudang.map((g, idx) => (
+                <div
+                  key={`m-g-${g.nama}-${idx}`}
+                  className="flex items-center justify-between gap-3 px-4 py-3 text-xs"
+                >
+                  <div className="min-w-0">
+                    <p className="font-semibold text-[var(--text-primary)]">
+                      {g.nama}
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                      <span className="uppercase">{g.provider || '-'}</span> •{' '}
+                      {g.jenis || '-'} • {g.tipe || '-'}
+                    </p>
+                  </div>
+                  <div className="shrink-0 rounded-xl bg-[var(--bg-page)] px-3 py-1.5 text-right">
+                    <p className="text-sm font-bold text-[var(--brand-primary)]">
+                      {formatNumber(g.stok)}
+                    </p>
+                    <p className="text-[9px] uppercase text-[var(--text-muted)]">
+                      Stok
+                    </p>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          {/* Desktop Table: Stok Gudang */}
+          <div className="hidden overflow-x-auto md:block">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-[var(--border-color)] bg-[var(--bg-page)]/60 text-[11px] uppercase text-[var(--text-secondary)]">
+                  <th className="px-4 py-2.5">No</th>
+                  <th className="px-3 py-2.5">Nama Produk</th>
+                  <th className="px-3 py-2.5">Provider</th>
+                  <th className="px-3 py-2.5">Jenis</th>
+                  <th className="px-3 py-2.5">Tipe</th>
+                  <th className="px-4 py-2.5 text-right">Stok</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-color)]">
+                {stockLoading ? (
+                  <tr>
+                    <td
+                      colSpan={6}
+                      className="px-4 py-8 text-center text-[var(--text-muted)]"
+                    >
+                      Memuat stok gudang...
+                    </td>
+                  </tr>
+                ) : filteredGudang.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={6}
+                      className="px-4 py-8 text-center text-[var(--text-muted)]"
+                    >
+                      Belum ada data stok gudang.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredGudang.map((g, idx) => (
+                    <tr
+                      key={`${g.nama}-${idx}`}
+                      className="transition hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                    >
+                      <td className="px-4 py-2.5 text-[var(--text-muted)]">
+                        {idx + 1}
+                      </td>
+                      <td className="px-3 py-2.5 font-medium text-[var(--text-primary)]">
+                        {g.nama}
+                      </td>
+                      <td className="px-3 py-2.5 uppercase text-[var(--text-secondary)]">
+                        {g.provider || '-'}
+                      </td>
+                      <td className="px-3 py-2.5 text-[var(--text-secondary)]">
+                        {g.jenis || '-'}
+                      </td>
+                      <td className="px-3 py-2.5 text-[var(--text-secondary)]">
+                        {g.tipe || '-'}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-bold text-[var(--brand-primary)]">
+                        {formatNumber(g.stok)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* ============================================================
+          TAB: SN CANVASSER (atau tampil juga di tab ALL)
+         ============================================================ */}
+      {(activeTab === 'canvasser' || activeTab === 'all') && (
+        <section className="surface-card mb-6 overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-color)] px-5 py-3.5">
+            <div>
+              <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                Sumber Data Detail: Distribusi Canvasser (
+                {filteredCanvasser.length} grup produk)
+              </h3>
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                Update otomatis ke halaman Canvasser, Dashboard, dan dropdown Canvasser
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => exportCanvasserToExcel(filteredCanvasser)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-color)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--brand-primary)]"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export Excel
+            </button>
+          </div>
+
+          {/* Mobile Card List: SN Canvasser */}
+          <div className="divide-y divide-[var(--border-color)] md:hidden">
+            {stockLoading ? (
+              <p className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+                Memuat data canvasser...
+              </p>
+            ) : filteredCanvasser.length === 0 ? (
+              <p className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+                Belum ada data SN canvasser.
+              </p>
+            ) : (
+              filteredCanvasser.map((c, idx) => {
+                const alokasi = c.items.filter(
+                  (i) => i.status === 'Alokasi'
+                ).length;
+                const sellIn = c.items.filter(
+                  (i) => i.status === 'Sell In'
+                ).length;
+                return (
+                  <div
+                    key={`m-c-${c.canvasser}-${c.nama}-${idx}`}
+                    className="space-y-2 px-4 py-3 text-xs"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <Link
+                          href={`/canvasser/${encodeURIComponent(c.canvasser)}`}
+                          className="font-bold text-[var(--brand-primary)] hover:underline"
+                        >
+                          {c.canvasser}
+                        </Link>
+                        <p className="truncate font-medium text-[var(--text-primary)]">
+                          {c.nama}
+                        </p>
+                      </div>
+                      <span className="shrink-0 rounded-full bg-[var(--bg-page)] px-2 py-0.5 text-[10px] font-semibold uppercase text-[var(--text-secondary)]">
+                        {c.provider || '-'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 rounded-xl bg-[var(--bg-page)] p-2 text-center">
+                      <div>
+                        <p className="text-[10px] text-[var(--text-muted)]">
+                          Alokasi
+                        </p>
+                        <p className="font-bold text-blue-600">
+                          {formatNumber(alokasi)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-[var(--text-muted)]">
+                          Sell In
+                        </p>
+                        <p className="font-bold text-emerald-600">
+                          {formatNumber(sellIn)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-[var(--text-muted)]">
+                          Total SN
+                        </p>
+                        <p className="font-bold text-[var(--text-primary)]">
+                          {formatNumber(c.items.length)}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Desktop Table: SN Canvasser */}
+          <div className="hidden overflow-x-auto md:block">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-[var(--border-color)] bg-[var(--bg-page)]/60 text-[11px] uppercase text-[var(--text-secondary)]">
+                  <th className="px-4 py-2.5">Canvasser</th>
+                  <th className="px-3 py-2.5">Produk</th>
+                  <th className="px-3 py-2.5">Provider</th>
+                  <th className="px-3 py-2.5 text-right">Alokasi</th>
+                  <th className="px-3 py-2.5 text-right">Sell In</th>
+                  <th className="px-4 py-2.5 text-right">Total SN</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-color)]">
+                {stockLoading ? (
+                  <tr>
+                    <td
+                      colSpan={6}
+                      className="px-4 py-8 text-center text-[var(--text-muted)]"
+                    >
+                      Memuat data canvasser...
+                    </td>
+                  </tr>
+                ) : filteredCanvasser.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={6}
+                      className="px-4 py-8 text-center text-[var(--text-muted)]"
+                    >
+                      Belum ada data SN canvasser.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredCanvasser.map((c, idx) => {
+                    const alokasi = c.items.filter(
+                      (i) => i.status === 'Alokasi'
+                    ).length;
+                    const sellIn = c.items.filter(
+                      (i) => i.status === 'Sell In'
+                    ).length;
+                    return (
+                      <tr
+                        key={`${c.canvasser}-${c.nama}-${idx}`}
+                        className="transition hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                      >
+                        <td className="px-4 py-2.5 font-semibold text-[var(--brand-primary)]">
+                          <Link
+                            href={`/canvasser/${encodeURIComponent(c.canvasser)}`}
+                            className="hover:underline"
+                          >
+                            {c.canvasser}
+                          </Link>
+                        </td>
+                        <td className="px-3 py-2.5 font-medium text-[var(--text-primary)]">
+                          {c.nama}
+                        </td>
+                        <td className="px-3 py-2.5 uppercase text-[var(--text-secondary)]">
+                          {c.provider || '-'}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-semibold text-blue-600">
+                          {formatNumber(alokasi)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-semibold text-emerald-600">
+                          {formatNumber(sellIn)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-bold">
+                          {formatNumber(c.items.length)}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* ============================================================
+          TAB: REKAP SO (atau tampil juga di tab ALL)
+         ============================================================ */}
+      {(activeTab === 'opname' || activeTab === 'all') && (
+        <section className="surface-card mb-6 overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-color)] px-5 py-3.5">
+            <div>
+              <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                Sumber Data Detail: Rekap Stock Opname ({filteredOpnames.length})
+              </h3>
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                Update otomatis ke halaman Rekap SO
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => exportOpnameToExcel(filteredOpnames)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-color)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--brand-primary)]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Export Excel
+              </button>
+              <Link
+                href="/stock-opname"
+                className="inline-flex items-center gap-1 rounded-xl bg-[var(--brand-primary)]/10 px-3 py-1.5 text-xs font-semibold text-[var(--brand-primary)] hover:bg-[var(--brand-primary)] hover:text-white"
+              >
+                <span>Buka Rekap SO</span>
+                <ExternalLink className="h-3 w-3" />
+              </Link>
+            </div>
+          </div>
+
+          {/* Mobile Card List: Rekap SO */}
+          <div className="divide-y divide-[var(--border-color)] md:hidden">
+            {opnameLoading ? (
+              <p className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+                Memuat rekap SO...
+              </p>
+            ) : filteredOpnames.length === 0 ? (
+              <p className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+                Belum ada dokumen Stock Opname.
+              </p>
+            ) : (
+              filteredOpnames.map((rec) => {
+                const sys = rec.items.reduce((s, i) => s + i.system, 0);
+                const phys = rec.items.reduce((s, i) => s + i.physical, 0);
+                return (
+                  <div key={`m-so-${rec.id}`} className="space-y-2 px-4 py-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <p className="font-mono font-bold text-[var(--brand-primary)]">
+                          {rec.kode}
+                        </p>
+                        <p className="text-[11px] text-[var(--text-secondary)]">
+                          {rec.location} • {rec.date}
+                        </p>
+                      </div>
+                      <span
+                        className={cn(
+                          'inline-flex rounded-full px-2.5 py-0.5 text-[10px] font-semibold',
+                          rec.status === 'valid'
+                            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+                            : 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+                        )}
+                      >
+                        {rec.status === 'valid' ? 'Valid' : 'Perlu Cek'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 rounded-xl bg-[var(--bg-page)] p-2 text-center">
+                      <div>
+                        <p className="text-[10px] text-[var(--text-muted)]">
+                          Item
+                        </p>
+                        <p className="font-bold">{rec.items.length}</p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-[var(--text-muted)]">
+                          Sistem
+                        </p>
+                        <p className="font-bold">{formatNumber(sys)}</p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-[var(--text-muted)]">
+                          Fisik
+                        </p>
+                        <p className="font-bold text-[var(--brand-primary)]">
+                          {formatNumber(phys)}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Desktop Table: Rekap SO */}
+          <div className="hidden overflow-x-auto md:block">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-[var(--border-color)] bg-[var(--bg-page)]/60 text-[11px] uppercase text-[var(--text-secondary)]">
+                  <th className="px-4 py-2.5">Kode</th>
+                  <th className="px-3 py-2.5">Tanggal</th>
+                  <th className="px-3 py-2.5">Lokasi</th>
+                  <th className="px-3 py-2.5 text-right">Item</th>
+                  <th className="px-3 py-2.5 text-right">Sistem</th>
+                  <th className="px-3 py-2.5 text-right">Fisik</th>
+                  <th className="px-4 py-2.5">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-color)]">
+                {opnameLoading ? (
+                  <tr>
+                    <td
+                      colSpan={7}
+                      className="px-4 py-8 text-center text-[var(--text-muted)]"
+                    >
+                      Memuat rekap SO...
+                    </td>
+                  </tr>
+                ) : filteredOpnames.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={7}
+                      className="px-4 py-8 text-center text-[var(--text-muted)]"
+                    >
+                      Belum ada dokumen Stock Opname.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredOpnames.map((rec) => {
+                    const sys = rec.items.reduce((s, i) => s + i.system, 0);
+                    const phys = rec.items.reduce((s, i) => s + i.physical, 0);
+                    return (
+                      <tr
+                        key={rec.id}
+                        className="transition hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                      >
+                        <td className="px-4 py-2.5 font-mono font-semibold text-[var(--brand-primary)]">
+                          {rec.kode}
+                        </td>
+                        <td className="px-3 py-2.5 text-[var(--text-secondary)]">
+                          {rec.date}
+                        </td>
+                        <td className="px-3 py-2.5 font-medium">
+                          {rec.location}
+                        </td>
+                        <td className="px-3 py-2.5 text-right">
+                          {rec.items.length}
+                        </td>
+                        <td className="px-3 py-2.5 text-right">
+                          {formatNumber(sys)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-semibold">
+                          {formatNumber(phys)}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <span
+                            className={cn(
+                              'inline-flex rounded-full px-2.5 py-0.5 text-[10px] font-semibold',
+                              rec.status === 'valid'
+                                ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+                                : 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+                            )}
+                          >
+                            {rec.status === 'valid' ? 'Valid' : 'Perlu Cek'}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* ============================================================
+          TAB: FILE EXCEL ROOT & RIWAYAT LOG
+         ============================================================ */}
+      {activeTab === 'logs' && (
+        <div className="space-y-6">
+          {/* Tabel 1: Root File Excel Aktif */}
+          <section className="surface-card overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-color)] px-5 py-3.5">
+              <div>
+                <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                  Root File Excel Aktif ({excelFiles.length})
+                </h3>
+                <p className="text-[11px] text-[var(--text-secondary)]">
+                  Upload ulang dengan nama file yang sama akan menimpa (rewrite) data file tersebut. Menghapus file akan langsung menghapus semua data payment di dalamnya.
+                </p>
+              </div>
+            </div>
+            {/* Mobile Card List: Root File Excel Aktif */}
+            <div className="divide-y divide-[var(--border-color)] md:hidden">
+              {excelFiles.length === 0 ? (
+                <p className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+                  Belum ada file Excel Root yang aktif. Upload file Excel di
+                  form atas untuk membuat root file baru.
+                </p>
+              ) : (
+                excelFiles.map((file) => (
+                  <div key={`m-rf-${file.id}`} className="space-y-2.5 p-4 text-xs">
+                    <div className="flex items-start gap-2.5">
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">
+                        <FileSpreadsheet className="h-4 w-4" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="break-all font-bold text-[var(--text-primary)]">
+                            {file.fileName}
+                          </p>
+                          {file.uploadCount > 1 && (
+                            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
+                              Rewrite #{file.uploadCount}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                          {new Date(file.updatedAt).toLocaleString('id-ID')} •{' '}
+                          {formatBytes(file.fileSize)}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 rounded-xl bg-[var(--bg-page)] p-2.5 text-center">
+                      <div>
+                        <p className="text-[10px] text-[var(--text-muted)]">
+                          Baris
+                        </p>
+                        <p className="font-bold text-indigo-600 dark:text-indigo-400">
+                          {file.paymentsCount}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-[var(--text-muted)]">
+                          Total Rp
+                        </p>
+                        <p className="truncate font-bold text-[var(--text-primary)]">
+                          {formatRupiah(file.totalPaymentNominal ?? 0)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-[var(--text-muted)]">
+                          Resi
+                        </p>
+                        <p className="font-bold text-emerald-600 dark:text-emerald-400">
+                          {file.uploadedResiCount ?? 0}/{file.paymentsCount}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedFileId(file.id);
+                          setActiveTab('payment');
+                        }}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] py-2.5 text-xs font-semibold text-[var(--text-primary)]"
+                      >
+                        <Eye className="h-3.5 w-3.5 text-[var(--brand-primary)]" />
+                        <span>Lihat Isi</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deleteExcelFileMutation.isPending}
+                        onClick={() =>
+                          handleDeleteExcelFile(
+                            file.id,
+                            file.fileName,
+                            file.paymentsCount
+                          )
+                        }
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50/70 py-2.5 text-xs font-semibold text-rose-700 disabled:opacity-50 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Hapus File</span>
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            {/* Desktop Table: Root File Excel Aktif */}
+            <div className="hidden overflow-x-auto md:block">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[var(--border-color)] bg-[var(--bg-page)]/60 text-[11px] uppercase text-[var(--text-secondary)]">
+                    <th className="px-4 py-2.5">Nama File Excel</th>
+                    <th className="px-3 py-2.5">Terakhir Diperbarui</th>
+                    <th className="px-3 py-2.5">Isi Data</th>
+                    <th className="px-3 py-2.5 text-right">Total Payment</th>
+                    <th className="px-3 py-2.5">Status Resi</th>
+                    <th className="px-4 py-2.5 text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-color)]">
+                  {excelFiles.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={6}
+                        className="px-4 py-10 text-center text-[var(--text-muted)]"
+                      >
+                        Belum ada file Excel Root yang aktif. Upload file Excel
+                        di tab Payment atau Master untuk membuat root file baru.
+                      </td>
+                    </tr>
+                  ) : (
+                    excelFiles.map((file) => (
+                      <tr
+                        key={file.id}
+                        className="transition hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                      >
+                        <td className="px-4 py-3">
+                          <div className="flex items-start gap-2">
+                            <FileSpreadsheet className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+                            <div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <p className="font-bold text-[var(--text-primary)]">
+                                  {file.fileName}
+                                </p>
+                                {file.uploadCount > 1 && (
+                                  <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
+                                    Rewrite #{file.uploadCount}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[10px] text-[var(--text-muted)]">
+                                {formatBytes(file.fileSize)} • Oleh{' '}
+                                {file.uploadedBy}
+                                {file.detectedSheets
+                                  ? ` • ${file.detectedSheets}`
+                                  : ''}
+                              </p>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                          {new Date(file.updatedAt).toLocaleString('id-ID')}
+                        </td>
+                        <td className="px-3 py-3">
+                          <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300">
+                            {file.paymentsCount} Baris Payment
+                          </span>
+                        </td>
+                        <td className="px-3 py-3 text-right font-bold text-[var(--text-primary)]">
+                          {formatRupiah(file.totalPaymentNominal ?? 0)}
+                        </td>
+                        <td className="px-3 py-3 text-[11px]">
+                          <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                            {file.uploadedResiCount ?? 0} Sudah
+                          </span>{' '}
+                          /{' '}
+                          <span className="text-amber-600 dark:text-amber-400">
+                            {Math.max(
+                              0,
+                              file.paymentsCount - (file.uploadedResiCount ?? 0)
+                            )}{' '}
+                            Belum
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedFileId(file.id);
+                                setActiveTab('payment');
+                              }}
+                              className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--brand-primary)]"
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                              <span>Lihat Isi</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deleteExcelFileMutation.isPending}
+                              onClick={() =>
+                                handleDeleteExcelFile(
+                                  file.id,
+                                  file.fileName,
+                                  file.paymentsCount
+                                )
+                              }
+                              className="inline-flex items-center gap-1 rounded-xl border border-rose-200 bg-rose-50/70 px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 transition hover:bg-rose-600 hover:text-white disabled:opacity-50 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              <span>Hapus File</span>
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* Tabel 2: Riwayat Log Aktivitas Upload & Hapus */}
+          <section className="surface-card overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-color)] px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <History className="h-4 w-4 text-[var(--brand-primary)]" />
+                <div>
+                  <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                    Log Aktivitas Upload, Rewrite &amp; Hapus (
+                    {filteredSyncLogs.length})
+                  </h3>
+                </div>
+              </div>
+              <div className="relative w-full sm:w-72">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+                <input
+                  type="text"
+                  value={logSearchQuery}
+                  onChange={(e) => setLogSearchQuery(e.target.value)}
+                  placeholder="Cari nama file Excel, sheet, pengunggah..."
+                  className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] py-2 pl-8 pr-3 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
+                />
+              </div>
+            </div>
+            {/* Mobile Card List: Log Aktivitas */}
+            <div className="divide-y divide-[var(--border-color)] md:hidden">
+              {filteredSyncLogs.length === 0 ? (
+                <p className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+                  Belum ada aktivitas upload atau hapus file Excel.
+                </p>
+              ) : (
+                filteredSyncLogs.map((log) => (
+                  <div key={`m-log-${log.id}`} className="space-y-1.5 p-3.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                        {new Date(log.createdAt).toLocaleString('id-ID')}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={cn(
+                            'rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase',
+                            log.syncMode === 'delete'
+                              ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300'
+                              : log.syncMode === 'rewrite' ||
+                                log.syncMode === 'replace'
+                              ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+                              : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                          )}
+                        >
+                          {log.syncMode || 'upsert'}
+                        </span>
+                        <span
+                          className={cn(
+                            'rounded-full px-2 py-0.5 text-[10px] font-semibold',
+                            log.status === 'deleted'
+                              ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300'
+                              : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+                          )}
+                        >
+                          {log.status}
+                        </span>
+                      </div>
+                    </div>
+                    <p className="break-all font-bold text-[var(--text-primary)]">
+                      {log.fileName || `Sync (${log.source})`}
+                    </p>
+                    <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                      {log.message || '-'}
+                    </p>
+                    <p className="text-[10px] text-[var(--text-muted)]">
+                      Oleh: {log.uploadedBy || 'Admin'}
+                    </p>
+                  </div>
+                ))
+              )}
+            </div>
+
+            {/* Desktop Table: Log Aktivitas */}
+            <div className="hidden overflow-x-auto md:block">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[var(--border-color)] bg-[var(--bg-page)]/60 text-[11px] uppercase text-[var(--text-secondary)]">
+                    <th className="px-4 py-2.5">Waktu</th>
+                    <th className="px-3 py-2.5">Nama File Excel</th>
+                    <th className="px-3 py-2.5">Aksi / Mode</th>
+                    <th className="px-3 py-2.5">Oleh</th>
+                    <th className="px-3 py-2.5">Ringkasan</th>
+                    <th className="px-4 py-2.5">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-color)]">
+                  {filteredSyncLogs.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={6}
+                        className="px-4 py-8 text-center text-[var(--text-muted)]"
+                      >
+                        Belum ada aktivitas upload atau hapus file Excel.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredSyncLogs.map((log) => (
+                      <tr
+                        key={log.id}
+                        className="transition hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                      >
+                        <td className="whitespace-nowrap px-4 py-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                          {new Date(log.createdAt).toLocaleString('id-ID')}
+                        </td>
+                        <td className="px-3 py-3 font-semibold text-[var(--text-primary)]">
+                          {log.fileName || `Sync (${log.source})`}
+                        </td>
+                        <td className="px-3 py-3">
+                          <span
+                            className={cn(
+                              'inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase',
+                              log.syncMode === 'delete'
+                                ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300'
+                                : log.syncMode === 'rewrite' ||
+                                  log.syncMode === 'replace'
+                                ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+                                : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                            )}
+                          >
+                            {log.syncMode || 'upsert'}
+                          </span>
+                        </td>
+                        <td className="px-3 py-3 text-[var(--text-secondary)]">
+                          {log.uploadedBy || 'Admin'}
+                        </td>
+                        <td className="max-w-sm px-3 py-3 text-[11px] text-[var(--text-secondary)]">
+                          {log.message || '-'}
+                        </td>
+                        <td className="px-4 py-3">
+                          <span
+                            className={cn(
+                              'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-semibold',
+                              log.status === 'deleted'
+                                ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300'
+                                : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+                            )}
+                          >
+                            {log.status}
+                          </span>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      )}
+    </AppShell>
+  );
+}

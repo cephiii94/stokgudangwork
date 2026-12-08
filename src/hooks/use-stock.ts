@@ -23,7 +23,7 @@ export function useStockDataset() {
 export function useStockOpnames(filters: { date?: string; location?: string }) {
   return useQuery<{
     records: StockOpnameRecord[];
-    storage: 'supabase' | 'local_file';
+    storage: 'neon' | 'local_file';
   }>({
     queryKey: ['stock-opnames', filters.date ?? '', filters.location ?? 'All'],
     queryFn: async () => {

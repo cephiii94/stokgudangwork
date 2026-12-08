@@ -25,6 +25,7 @@ export default function SyncPage() {
 
   const [parsedPayload, setParsedPayload] = useState<SyncPayload | null>(null);
   const [fileName, setFileName] = useState<string>('');
+  const [fileSize, setFileSize] = useState<number>(0);
   const [importing, setImporting] = useState(false);
   const [migrating, setMigrating] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -36,6 +37,7 @@ export default function SyncPage() {
       const payload = await parseExcelOrCsvFile(file);
       setParsedPayload(payload);
       setFileName(file.name);
+      setFileSize(file.size);
       showToast(
         `File dibaca: ${payload.gudang.length} produk gudang & ${payload.canvasserItems.length} SN canvasser.`,
         'info'
@@ -55,7 +57,11 @@ export default function SyncPage() {
       const res = await fetch('/api/sync/import', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(parsedPayload),
+        body: JSON.stringify({
+          ...parsedPayload,
+          fileName,
+          fileSize,
+        }),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Import gagal');
@@ -75,7 +81,7 @@ export default function SyncPage() {
   const handleMigrateFirebase = async () => {
     setMigrating(true);
     try {
-      const res = await fetch('/api/sync/firebase-to-supabase', {
+      const res = await fetch('/api/sync/firebase-to-neon', {
         method: 'POST',
       });
       const json = await res.json();
@@ -195,7 +201,7 @@ export default function SyncPage() {
           )}
         </section>
 
-        {/* Card 2: Firebase Bridge -> Supabase & Google Sheets Webhook */}
+        {/* Card 2: Firebase Bridge -> Neon & Google Sheets Webhook */}
         <div className="space-y-6">
           <section className="surface-card p-6">
             <div className="mb-3 flex items-center gap-2.5">
@@ -204,13 +210,13 @@ export default function SyncPage() {
               </div>
               <div>
                 <h3 className="text-base font-semibold text-[var(--text-primary)]">
-                  Bridge Firebase → Supabase
+                  Bridge Firebase → Neon PostgreSQL
                 </h3>
                 <p className="text-xs text-[var(--text-secondary)]">
                   Status saat ini:{' '}
                   <strong>
-                    {data?.source === 'supabase'
-                      ? 'Supabase PostgreSQL Aktif'
+                    {data?.source === 'neon'
+                      ? 'Neon PostgreSQL Aktif'
                       : 'Firebase Bridge (Server-Side)'}
                   </strong>
                 </p>
@@ -220,7 +226,7 @@ export default function SyncPage() {
             <p className="mb-4 text-xs leading-relaxed text-[var(--text-secondary)]">
               Klik tombol di bawah untuk menyalin snapshot stok &amp; seluruh SN
               canvasser dari Firebase RTDB lama langsung ke tabel PostgreSQL
-              Supabase Anda.
+              Neon Anda.
             </p>
 
             <button
@@ -235,7 +241,7 @@ export default function SyncPage() {
               <span>
                 {migrating
                   ? 'Menyinkronkan dari Firebase...'
-                  : 'Sinkronkan Data Firebase ke Supabase'}
+                  : 'Sinkronkan Data Firebase ke Neon'}
               </span>
             </button>
           </section>

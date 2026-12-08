@@ -20,32 +20,52 @@ import {
   AlertTriangle,
   Wrench,
   UploadCloud,
+  ReceiptText,
+  ShieldCheck,
 } from 'lucide-react';
 import { useTheme } from '@/components/providers';
 import { useStockDataset } from '@/hooks/use-stock';
+import { useAuthStatus } from '@/hooks/use-auth-status';
 import { Modal } from '@/components/ui/modal';
 import { cn, isDateToday } from '@/lib/utils';
-import { getSupabaseBrowserClient } from '@/lib/supabase/client';
+import { authClient } from '@/lib/auth/client';
 
 const NAV_ITEMS = [
-  { href: '/', label: 'Home', shortLabel: 'Home', icon: Home },
+  { href: '/', label: 'Home', shortLabel: 'Home', icon: Home, adminOnly: false },
   {
     href: '/dashboard',
     label: 'Dashboard',
     shortLabel: 'Dash',
     icon: PieChart,
+    adminOnly: false,
   },
   {
     href: '/stock-opname',
     label: 'Rekap SO',
     shortLabel: 'SO',
     icon: ClipboardList,
+    adminOnly: false,
+  },
+  {
+    href: '/payment',
+    label: 'Payment & Resi',
+    shortLabel: 'Pay',
+    icon: ReceiptText,
+    adminOnly: false,
+  },
+  {
+    href: '/admin',
+    label: 'Admin Data',
+    shortLabel: 'Admin',
+    icon: ShieldCheck,
+    adminOnly: true,
   },
   {
     href: '/sync',
-    label: 'Import & Sync',
+    label: 'Sync Bridge',
     shortLabel: 'Sync',
     icon: UploadCloud,
+    adminOnly: true,
   },
 ];
 
@@ -60,6 +80,15 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
   const router = useRouter();
   const { theme, toggleTheme } = useTheme();
   const { data, isFetching, refetch } = useStockDataset();
+  const { data: authStatus } = useAuthStatus();
+
+  const isAdminUser =
+    !authStatus?.authConfigured || authStatus?.user?.role === 'admin';
+
+  const visibleNavItems = useMemo(
+    () => NAV_ITEMS.filter((item) => !item.adminOnly || isAdminUser),
+    [isAdminUser]
+  );
 
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifRead, setNotifRead] = useState(false);
@@ -85,22 +114,23 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
   }, [data?.updateTimestamps]);
 
   const handleSignOut = async () => {
-    const supabase = getSupabaseBrowserClient();
-    if (supabase) {
-      await supabase.auth.signOut();
-      router.push('/login');
-      router.refresh();
+    try {
+      await authClient.signOut();
+    } catch {
+      // ignore if Neon Auth not configured
     }
+    router.push('/login');
+    router.refresh();
   };
 
   const sourceBadge =
-    data?.source === 'supabase'
+    data?.source === 'neon'
       ? {
-          label: 'Supabase Live',
+          label: 'Neon Live',
           cls: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300',
         }
       : {
-          label: 'Firebase Bridge',
+          label: 'Mode Bridge',
           cls: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300',
         };
 
@@ -181,7 +211,7 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
         </div>
 
         <nav className="flex-1 space-y-1.5">
-          {NAV_ITEMS.map((item) => {
+          {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const active =
               item.href === '/'
@@ -225,13 +255,15 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
           <div className="flex items-center justify-between rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] p-3">
             <div className="min-w-0">
               <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                Admin PPU
+                {authStatus?.user?.name || 'Admin PPU'}
               </p>
               <p className="text-[11px] text-[var(--text-muted)]">
-                {data?.supabaseConfigured ? 'Auth Aktif' : 'Mode Bridge'}
+                {data?.authConfigured
+                  ? `Role: ${authStatus?.user?.role ?? 'user'}`
+                  : 'Mode Bridge'}
               </p>
             </div>
-            {data?.supabaseConfigured ? (
+            {data?.authConfigured ? (
               <button
                 type="button"
                 onClick={handleSignOut}
@@ -355,8 +387,8 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
 
       {/* Mobile Bottom Navigation */}
       <nav className="fixed bottom-0 left-0 right-0 z-40 border-t border-[var(--border-color)] bg-[var(--bg-surface)]/95 backdrop-blur md:hidden">
-        <div className="grid grid-cols-4">
-          {NAV_ITEMS.map((item) => {
+        <div className="flex items-center justify-around">
+          {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const active =
               item.href === '/'
@@ -367,7 +399,7 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
                 key={item.href}
                 href={item.href}
                 className={cn(
-                  'flex flex-col items-center gap-1 py-2.5 text-[11px] font-medium transition',
+                  'flex flex-1 flex-col items-center gap-1 py-2.5 text-[10px] font-medium transition',
                   active
                     ? 'text-[var(--brand-primary)]'
                     : 'text-[var(--text-muted)]'
@@ -468,8 +500,8 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
                 Versi & Arsitektur
               </h4>
               <p className="mt-1">
-                Versi 3.0.0 — Next.js App Router + TypeScript + Tailwind CSS +
-                Supabase PostgreSQL (dengan Firebase Bridge).
+                Versi 3.1.0 — Next.js App Router + TypeScript + Tailwind CSS +
+                Neon PostgreSQL + Neon Auth + Object Storage cloudra.id (S3).
               </p>
             </div>
             <div>

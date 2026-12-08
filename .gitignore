@@ -34,3 +34,5 @@ next-env.d.ts
 
 # local bridge data (auto-generated fallback)
 data/local-opnames.json
+data/local-payments.json
+data/uploads/

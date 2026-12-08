@@ -2,9 +2,9 @@ import { NextResponse } from 'next/server';
 import {
   fetchFirebaseRawPayload,
   firebaseRawToSyncPayload,
-  syncStockToSupabase,
+  syncStockToNeon,
 } from '@/lib/data/stock-service';
-import { isSupabaseAdminConfigured } from '@/lib/supabase/config';
+import { isDatabaseConfigured } from '@/lib/db/config';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,7 +20,7 @@ export async function POST() {
 
     const payload = firebaseRawToSyncPayload(raw);
 
-    if (!isSupabaseAdminConfigured()) {
+    if (!isDatabaseConfigured()) {
       return NextResponse.json(
         {
           ok: false,
@@ -30,26 +30,26 @@ export async function POST() {
             canvasserItemsCount: payload.canvasserItems.length,
           },
           error:
-            'SUPABASE_SERVICE_ROLE_KEY belum diatur di .env.local. Preview Firebase berhasil dibaca, silakan lengkapi env Supabase untuk migrasi permanen.',
+            'DATABASE_URL Neon belum diatur di .env.local. Preview Firebase berhasil dibaca, silakan lengkapi DATABASE_URL untuk migrasi permanen.',
         },
         { status: 400 }
       );
     }
 
-    const result = await syncStockToSupabase(payload);
+    const result = await syncStockToNeon(payload);
     return NextResponse.json({
       ok: true,
       ...result,
-      message: `Migrasi Firebase -> Supabase berhasil! ${result.gudangCount} produk gudang & ${result.canvasserItemsCount} item SN tersimpan.`,
+      message: `Migrasi Firebase → Neon berhasil! ${result.gudangCount} produk gudang & ${result.canvasserItemsCount} item SN tersimpan.`,
     });
   } catch (error) {
-    console.error('[API /api/sync/firebase-to-supabase POST]', error);
+    console.error('[API /api/sync/firebase-to-neon POST]', error);
     return NextResponse.json(
       {
         error:
           error instanceof Error
             ? error.message
-            : 'Gagal melakukan sinkronisasi Firebase ke Supabase.',
+            : 'Gagal melakukan sinkronisasi Firebase ke Neon.',
       },
       { status: 500 }
     );

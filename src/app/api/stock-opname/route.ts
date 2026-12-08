@@ -4,6 +4,8 @@ import {
   listStockOpnames,
   saveStockOpname,
 } from '@/lib/data/stock-service';
+import { getServerSessionUser } from '@/lib/auth/server';
+import { isNeonAuthConfigured } from '@/lib/db/config';
 import type { StockOpnameItem } from '@/types/stock';
 
 export const dynamic = 'force-dynamic';
@@ -27,6 +29,14 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
+    const user = isNeonAuthConfigured() ? await getServerSessionUser() : null;
+    if (isNeonAuthConfigured() && !user) {
+      return NextResponse.json(
+        { error: 'Unauthorized. Silakan login terlebih dahulu.' },
+        { status: 401 }
+      );
+    }
+
     const body = (await request.json()) as {
       id?: string;
       date?: string;
@@ -64,7 +74,8 @@ export async function POST(request: NextRequest) {
       date: body.date,
       location: body.location,
       catatanUmum: body.catatanUmum,
-      createdByName: body.createdByName || 'Admin',
+      createdById: user?.id ?? null,
+      createdByName: user?.name || body.createdByName || 'Admin',
       items: validItems,
     });
 
@@ -80,6 +91,16 @@ export async function POST(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   try {
+    if (isNeonAuthConfigured()) {
+      const user = await getServerSessionUser();
+      if (!user) {
+        return NextResponse.json(
+          { error: 'Unauthorized. Silakan login terlebih dahulu.' },
+          { status: 401 }
+        );
+      }
+    }
+
     const { searchParams } = new URL(request.url);
     const id = searchParams.get('id');
 
