@@ -5,6 +5,7 @@ import type { PaymentRecord, PaymentStatus } from '@/types/stock';
 
 export function usePayments(filters: {
   date?: string;
+  month?: string;
   spv?: string;
   canvasser?: string;
   status?: string;
@@ -18,6 +19,7 @@ export function usePayments(filters: {
     queryKey: [
       'payments',
       filters.date ?? '',
+      filters.month ?? '',
       filters.spv ?? 'All',
       filters.canvasser ?? 'All',
       filters.status ?? 'All',
@@ -26,6 +28,9 @@ export function usePayments(filters: {
     queryFn: async () => {
       const params = new URLSearchParams();
       if (filters.date) params.set('date', filters.date);
+      if (filters.month && filters.month !== 'All') {
+        params.set('month', filters.month);
+      }
       if (filters.spv && filters.spv !== 'All') {
         params.set('spv', filters.spv);
       }

@@ -29,12 +29,20 @@ export async function GET(request: NextRequest) {
 
     const { searchParams } = new URL(request.url);
     const date = searchParams.get('date') || undefined;
+    const month = searchParams.get('month') || undefined;
     const spv = searchParams.get('spv') || undefined;
     const canvasser = searchParams.get('canvasser') || undefined;
     const status = searchParams.get('status') || undefined;
     const search = searchParams.get('search') || undefined;
 
-    const result = await listPayments({ date, spv, canvasser, status, search });
+    const result = await listPayments({
+      date,
+      month,
+      spv,
+      canvasser,
+      status,
+      search,
+    });
     return NextResponse.json(result);
   } catch (error) {
     console.error('[API /api/payments GET]', error);

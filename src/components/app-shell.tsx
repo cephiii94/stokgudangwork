@@ -1,6 +1,12 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useQueryClient } from '@tanstack/react-query';
@@ -22,6 +28,8 @@ import {
   Wrench,
   ReceiptText,
   ShieldCheck,
+  PanelLeftClose,
+  Menu,
 } from 'lucide-react';
 import { useTheme } from '@/components/providers';
 import { useStockDataset } from '@/hooks/use-stock';
@@ -62,6 +70,52 @@ const NAV_ITEMS = [
   },
 ];
 
+const SIDEBAR_STORAGE_KEY = 'desktop-sidebar-hidden';
+const sidebarListeners = new Set<() => void>();
+let sidebarHiddenFallback = false;
+
+function getDesktopSidebarHidden(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const saved = window.localStorage.getItem(SIDEBAR_STORAGE_KEY);
+    if (saved === 'true') return true;
+    if (saved === 'false') return false;
+  } catch {
+    return sidebarHiddenFallback;
+  }
+  return sidebarHiddenFallback;
+}
+
+function setDesktopSidebarHidden(next: boolean) {
+  sidebarHiddenFallback = next;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(SIDEBAR_STORAGE_KEY, String(next));
+    } catch {
+      // ignore storage errors
+    }
+  }
+  sidebarListeners.forEach((listener) => listener());
+}
+
+function subscribeDesktopSidebar(callback: () => void) {
+  sidebarListeners.add(callback);
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === null || event.key === SIDEBAR_STORAGE_KEY) {
+      callback();
+    }
+  };
+  window.addEventListener('storage', onStorage);
+  return () => {
+    sidebarListeners.delete(callback);
+    window.removeEventListener('storage', onStorage);
+  };
+}
+
+function getServerDesktopSidebarHidden(): boolean {
+  return false;
+}
+
 interface AppShellProps {
   title: string;
   subtitle?: string;
@@ -89,6 +143,36 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
   const [infoTab, setInfoTab] = useState<'pengumuman' | 'aplikasi'>(
     'pengumuman'
   );
+
+  const sidebarHidden = useSyncExternalStore(
+    subscribeDesktopSidebar,
+    getDesktopSidebarHidden,
+    getServerDesktopSidebarHidden
+  );
+
+  const toggleSidebar = useCallback(() => {
+    setDesktopSidebarHidden(!getDesktopSidebarHidden());
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === 'b'
+      ) {
+        if (!window.matchMedia('(min-width: 768px)').matches) return;
+        const target = event.target as HTMLElement | null;
+        if (target?.isContentEditable) return;
+        event.preventDefault();
+        toggleSidebar();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [toggleSidebar]);
 
   const notifications = useMemo(() => {
     const list: string[] = [];
@@ -197,98 +281,131 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
       </header>
 
       {/* Desktop Sidebar */}
-      <aside className="sticky top-0 hidden h-screen w-64 shrink-0 flex-col border-r border-[var(--border-color)] bg-[var(--bg-surface)] px-5 py-6 md:flex">
-        <div className="mb-8 flex items-center gap-3">
-          <img
-            src="/icon.png"
-            alt="Logo PPU"
-            className="h-9 w-9 rounded-xl object-cover shadow-xs"
-          />
-          <div>
-            <h1 className="text-base font-bold tracking-tight text-[var(--brand-primary)]">
-              STOK GUDANG
-            </h1>
-            <p className="text-[11px] font-medium text-[var(--text-muted)]">
-              Distribusi PPU • V3
-            </p>
+      <aside
+        id="desktop-sidebar"
+        aria-label="Navigasi utama"
+        aria-hidden={sidebarHidden}
+        inert={sidebarHidden || undefined}
+        className={cn(
+          'sticky top-0 hidden h-screen min-w-0 shrink-0 overflow-hidden bg-[var(--bg-surface)] transition-[width,border-color] duration-200 ease-in-out md:flex',
+          sidebarHidden
+            ? 'pointer-events-none w-0 border-r-0 border-transparent'
+            : 'w-64 border-r border-[var(--border-color)]'
+        )}
+      >
+        <div
+          className={cn(
+            'flex h-full w-64 shrink-0 flex-col px-5 py-6 transition-[opacity,transform] duration-200 ease-in-out',
+            sidebarHidden
+              ? '-translate-x-4 opacity-0'
+              : 'translate-x-0 opacity-100'
+          )}
+        >
+          <div className="mb-8 flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <img
+                src="/icon.png"
+                alt="Logo PPU"
+                className="h-9 w-9 shrink-0 rounded-xl object-cover shadow-xs"
+              />
+              <div className="min-w-0">
+                <h1 className="truncate text-[15px] font-bold tracking-tight text-[var(--brand-primary)]">
+                  STOK GUDANG
+                </h1>
+                <p className="truncate text-[11px] font-medium text-[var(--text-muted)]">
+                  Distribusi PPU • V3
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={toggleSidebar}
+              aria-label="Sembunyikan sidebar"
+              aria-controls="desktop-sidebar"
+              aria-expanded={!sidebarHidden}
+              title="Sembunyikan sidebar (Ctrl+B)"
+              className="shrink-0 rounded-lg border border-[var(--border-color)] bg-[var(--bg-page)] p-1.5 text-[var(--text-secondary)] transition hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)]"
+            >
+              <PanelLeftClose className="h-4 w-4" />
+            </button>
           </div>
-        </div>
 
-        <nav className="flex-1 space-y-1.5">
-          {visibleNavItems.map((item) => {
-            const Icon = item.icon;
-            const active =
-              item.href === '/'
-                ? pathname === '/'
-                : pathname.startsWith(item.href);
+          <nav className="flex-1 space-y-1.5 overflow-y-auto">
+            {visibleNavItems.map((item) => {
+              const Icon = item.icon;
+              const active =
+                item.href === '/'
+                  ? pathname === '/'
+                  : pathname.startsWith(item.href);
 
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  className={cn(
+                    'flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition',
+                    active
+                      ? 'bg-[var(--brand-primary)] text-white shadow-sm'
+                      : 'text-[var(--text-secondary)] hover:bg-slate-100 hover:text-[var(--text-primary)] dark:hover:bg-slate-800'
+                  )}
+                >
+                  <Icon className="h-4 w-4 shrink-0" />
+                  <span>{item.label}</span>
+                </Link>
+              );
+            })}
+          </nav>
+
+          <div className="mt-auto space-y-3 pt-4">
+            <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] p-3">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-secondary)]">
+                <Database className="h-3.5 w-3.5 text-[var(--brand-primary)]" />
+                <span>Sumber Data</span>
+              </div>
+              <span
                 className={cn(
-                  'flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition',
-                  active
-                    ? 'bg-[var(--brand-primary)] text-white shadow-sm'
-                    : 'text-[var(--text-secondary)] hover:bg-slate-100 hover:text-[var(--text-primary)] dark:hover:bg-slate-800'
+                  'mt-1.5 inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold',
+                  sourceBadge.cls
                 )}
               >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
-              </Link>
-            );
-          })}
-        </nav>
-
-        <div className="mt-auto space-y-3 pt-4">
-          <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] p-3">
-            <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-secondary)]">
-              <Database className="h-3.5 w-3.5 text-[var(--brand-primary)]" />
-              <span>Sumber Data</span>
+                {sourceBadge.label}
+              </span>
             </div>
-            <span
-              className={cn(
-                'mt-1.5 inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold',
-                sourceBadge.cls
+
+            <div className="flex items-center justify-between rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] p-3">
+              <div className="min-w-0">
+                <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                  {authStatus?.user?.name || 'Admin PPU'}
+                </p>
+                <p className="truncate text-[11px] text-[var(--text-muted)]">
+                  {data?.authConfigured
+                    ? `${
+                        authStatus?.user?.username
+                          ? `@${authStatus.user.username} • `
+                          : ''
+                      }${authStatus?.user?.role ?? 'user'}`
+                    : 'Mode Bridge'}
+                </p>
+              </div>
+              {data?.authConfigured ? (
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950"
+                  title="Keluar"
+                >
+                  <LogOut className="h-4 w-4" />
+                </button>
+              ) : (
+                <Link
+                  href="/login"
+                  className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-blue-50 hover:text-[var(--brand-primary)] dark:hover:bg-slate-800"
+                  title="Halaman Login"
+                >
+                  <LogIn className="h-4 w-4" />
+                </Link>
               )}
-            >
-              {sourceBadge.label}
-            </span>
-          </div>
-
-          <div className="flex items-center justify-between rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] p-3">
-            <div className="min-w-0">
-              <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                {authStatus?.user?.name || 'Admin PPU'}
-              </p>
-              <p className="truncate text-[11px] text-[var(--text-muted)]">
-                {data?.authConfigured
-                  ? `${
-                      authStatus?.user?.username
-                        ? `@${authStatus.user.username} • `
-                        : ''
-                    }${authStatus?.user?.role ?? 'user'}`
-                  : 'Mode Bridge'}
-              </p>
             </div>
-            {data?.authConfigured ? (
-              <button
-                type="button"
-                onClick={handleSignOut}
-                className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950"
-                title="Keluar"
-              >
-                <LogOut className="h-4 w-4" />
-              </button>
-            ) : (
-              <Link
-                href="/login"
-                className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-blue-50 hover:text-[var(--brand-primary)] dark:hover:bg-slate-800"
-                title="Halaman Login"
-              >
-                <LogIn className="h-4 w-4" />
-              </Link>
-            )}
           </div>
         </div>
       </aside>
@@ -296,15 +413,30 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
       {/* Main Content Area */}
       <main className="min-w-0 flex-1 px-4 pb-24 pt-5 sm:px-6 md:px-8 md:pb-10 md:pt-7">
         <header className="mb-6 flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="text-xl font-bold text-[var(--text-primary)] sm:text-2xl">
-              {title}
-            </h2>
-            {subtitle && (
-              <p className="mt-0.5 text-xs text-[var(--text-secondary)] sm:text-sm">
-                {subtitle}
-              </p>
+          <div className="flex min-w-0 flex-1 items-start gap-3">
+            {sidebarHidden && (
+              <button
+                type="button"
+                onClick={toggleSidebar}
+                aria-label="Tampilkan sidebar"
+                aria-controls="desktop-sidebar"
+                aria-expanded={false}
+                title="Tampilkan sidebar (Ctrl+B)"
+                className="mt-0.5 hidden shrink-0 items-center justify-center rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-2 text-[var(--text-secondary)] shadow-xs transition hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)] md:inline-flex"
+              >
+                <Menu className="h-4 w-4" />
+              </button>
             )}
+            <div className="min-w-0">
+              <h2 className="text-xl font-bold text-[var(--text-primary)] sm:text-2xl">
+                {title}
+              </h2>
+              {subtitle && (
+                <p className="mt-0.5 text-xs text-[var(--text-secondary)] sm:text-sm">
+                  {subtitle}
+                </p>
+              )}
+            </div>
           </div>
 
           <div className="hidden items-center gap-2 md:flex">

@@ -249,6 +249,7 @@ function buildImportKey(
 
 export async function listPayments(filters?: {
   date?: string;
+  month?: string;
   spv?: string;
   canvasser?: string;
   status?: string;
@@ -265,6 +266,10 @@ export async function listPayments(filters?: {
     try {
       await ensurePaymentSchema();
       const dateFilter = filters?.date?.trim() || null;
+      const rawMonth = filters?.month?.trim() || '';
+      const monthStart = /^\d{4}-(0[1-9]|1[0-2])$/.test(rawMonth)
+        ? `${rawMonth}-01`
+        : null;
       const spvFilter =
         filters?.spv && filters.spv !== 'All'
           ? normalizeSpv(filters.spv)
@@ -291,6 +296,13 @@ export async function listPayments(filters?: {
           created_by_name, created_at, updated_at
         FROM public.payments
         WHERE (${dateFilter}::date IS NULL OR tanggal = ${dateFilter}::date)
+          AND (
+            ${monthStart}::date IS NULL
+            OR (
+              tanggal >= ${monthStart}::date
+              AND tanggal < (${monthStart}::date + INTERVAL '1 month')
+            )
+          )
           AND (${spvFilter}::text IS NULL OR COALESCE(spv, '') = ${spvFilter})
           AND (${canvFilter}::text IS NULL OR canvasser_name = ${canvFilter})
           AND (${statusFilter}::text IS NULL OR status = ${statusFilter})
@@ -320,6 +332,10 @@ export async function listPayments(filters?: {
   let records = await readLocalPayments();
   if (filters?.date) {
     records = records.filter((r) => r.date === filters.date);
+  }
+  if (filters?.month && /^\d{4}-(0[1-9]|1[0-2])$/.test(filters.month.trim())) {
+    const targetMonth = filters.month.trim();
+    records = records.filter((r) => r.date.startsWith(targetMonth));
   }
   if (filters?.spv && filters.spv !== 'All') {
     const targetSpv = normalizeSpv(filters.spv);
