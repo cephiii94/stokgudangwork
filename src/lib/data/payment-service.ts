@@ -389,6 +389,74 @@ export async function getPaymentById(
   return records.find((r) => r.id === id) ?? null;
 }
 
+export async function getPaymentsByIds(
+  ids: string[]
+): Promise<PaymentRecord[]> {
+  const uniqueIds = Array.from(
+    new Set(ids.map((v) => v.trim()).filter(Boolean))
+  );
+  if (uniqueIds.length === 0) return [];
+
+  const sql = getNeonSql();
+  if (sql) {
+    try {
+      await ensurePaymentSchema();
+      const rows = (await sql`
+        SELECT
+          id, kode, row_no, tanggal, spv, canvasser_id, canvasser_name,
+          product_id, product_name, total_product,
+          metode, nominal, status, sender_name, transfer_date, catatan, import_key,
+          source_file_id, source_file_name,
+          resi_key, resi_filename, resi_mime_type, resi_size, resi_storage,
+          created_by_name, created_at, updated_at
+        FROM public.payments
+        WHERE id = ANY(${uniqueIds}::uuid[])
+        ORDER BY COALESCE(row_no, 999999) ASC, created_at ASC
+      `) as Array<Record<string, unknown>>;
+      return rows.map(mapRowToPayment);
+    } catch (err) {
+      console.error('[Neon getPaymentsByIds fallback]', err);
+    }
+  }
+
+  const idSet = new Set(uniqueIds);
+  const records = await readLocalPayments();
+  return records.filter((r) => idSet.has(r.id));
+}
+
+async function deleteReceiptIfUnusedNeon(
+  resiKey: string | null | undefined,
+  resiStorage: 's3' | 'local' | null | undefined
+): Promise<void> {
+  if (!resiKey) return;
+  const sql = getNeonSql();
+  if (!sql) return;
+  try {
+    const rows = (await sql`
+      SELECT COUNT(*)::int AS cnt
+      FROM public.payments
+      WHERE resi_key = ${resiKey}
+    `) as Array<{ cnt: number }>;
+    if ((rows[0]?.cnt ?? 0) === 0) {
+      await deleteReceiptFromStorage(resiKey, resiStorage);
+    }
+  } catch (err) {
+    console.warn('[deleteReceiptIfUnusedNeon warning]', err);
+  }
+}
+
+async function deleteReceiptIfUnusedLocal(
+  remainingRecords: PaymentRecord[],
+  resiKey: string | null | undefined,
+  resiStorage: 's3' | 'local' | null | undefined
+): Promise<void> {
+  if (!resiKey) return;
+  const stillUsed = remainingRecords.some((r) => r.resiKey === resiKey);
+  if (!stillUsed) {
+    await deleteReceiptFromStorage(resiKey, resiStorage);
+  }
+}
+
 export interface SavePaymentInput {
   id?: string;
   rowNo?: number | null;
@@ -518,7 +586,7 @@ export async function savePayment(input: SavePaymentInput): Promise<{
             (input.resi || input.removeResi) &&
             existing.resiKey !== nextResiKey
           ) {
-            await deleteReceiptFromStorage(
+            await deleteReceiptIfUnusedNeon(
               existing.resiKey,
               existing.resiStorage
             );
@@ -661,16 +729,21 @@ export async function savePayment(input: SavePaymentInput): Promise<{
         updatedAt: new Date().toISOString(),
       };
 
+      records[idx] = updated;
+      await writeLocalPayments(records);
+
       if (
         existing.resiKey &&
         (input.resi || input.removeResi) &&
         existing.resiKey !== nextResiKey
       ) {
-        await deleteReceiptFromStorage(existing.resiKey, existing.resiStorage);
+        await deleteReceiptIfUnusedLocal(
+          records,
+          existing.resiKey,
+          existing.resiStorage
+        );
       }
 
-      records[idx] = updated;
-      await writeLocalPayments(records);
       return { record: updated, storage: 'local_file' };
     }
   }
@@ -714,6 +787,136 @@ export async function savePayment(input: SavePaymentInput): Promise<{
   records.unshift(newRecord);
   await writeLocalPayments(records);
   return { record: newRecord, storage: 'local_file' };
+}
+
+export interface ApplyGroupReceiptInput {
+  ids: string[];
+  senderName?: string;
+  transferDate?: string | null;
+  catatan?: string;
+  resi?: {
+    key: string;
+    filename: string;
+    mimeType: string;
+    size: number;
+    storage: 's3' | 'local';
+  } | null;
+  removeResi?: boolean;
+}
+
+export async function applyReceiptToPayments(
+  input: ApplyGroupReceiptInput
+): Promise<{
+  records: PaymentRecord[];
+  storage: 'neon' | 'local_file';
+}> {
+  const uniqueIds = Array.from(
+    new Set(input.ids.map((v) => v.trim()).filter(Boolean))
+  );
+  if (uniqueIds.length === 0) {
+    return { records: [], storage: getNeonSql() ? 'neon' : 'local_file' };
+  }
+
+  const sql = getNeonSql();
+  const nextStatus: PaymentStatus = input.resi
+    ? 'sudah_upload'
+    : 'belum_upload';
+  const nextSenderName = input.removeResi
+    ? ''
+    : (input.senderName ?? '').trim();
+  const nextTransferDate = input.removeResi
+    ? null
+    : input.transferDate || null;
+  const trimmedNote = (input.catatan ?? '').trim();
+
+  if (sql) {
+    try {
+      await ensurePaymentSchema();
+      const existing = await getPaymentsByIds(uniqueIds);
+      const oldReceipts = new Map<string, 's3' | 'local' | null>();
+      for (const rec of existing) {
+        if (rec.resiKey && rec.resiKey !== input.resi?.key) {
+          oldReceipts.set(rec.resiKey, rec.resiStorage);
+        }
+      }
+
+      const rows = (await sql`
+        UPDATE public.payments
+        SET
+          status = ${nextStatus},
+          sender_name = ${nextSenderName},
+          transfer_date = ${nextTransferDate}::date,
+          catatan = CASE
+            WHEN ${trimmedNote} <> '' THEN ${trimmedNote}
+            ELSE catatan
+          END,
+          resi_key = ${input.resi?.key ?? null},
+          resi_filename = ${input.resi?.filename ?? null},
+          resi_mime_type = ${input.resi?.mimeType ?? null},
+          resi_size = ${input.resi?.size ?? null},
+          resi_storage = ${input.resi?.storage ?? null},
+          updated_at = NOW()
+        WHERE id = ANY(${uniqueIds}::uuid[])
+        RETURNING
+          id, kode, row_no, tanggal, spv, canvasser_id, canvasser_name,
+          product_id, product_name, total_product,
+          metode, nominal, status, sender_name, transfer_date, catatan, import_key,
+          source_file_id, source_file_name,
+          resi_key, resi_filename, resi_mime_type, resi_size, resi_storage,
+          created_by_name, created_at, updated_at
+      `) as Array<Record<string, unknown>>;
+
+      for (const [oldKey, oldStorage] of oldReceipts.entries()) {
+        await deleteReceiptIfUnusedNeon(oldKey, oldStorage);
+      }
+
+      return {
+        records: rows.map(mapRowToPayment),
+        storage: 'neon',
+      };
+    } catch (err) {
+      console.error('[Neon applyReceiptToPayments fallback]', err);
+    }
+  }
+
+  const allRecords = await readLocalPayments();
+  const idSet = new Set(uniqueIds);
+  const oldReceipts = new Map<string, 's3' | 'local' | null>();
+  const nowIso = new Date().toISOString();
+  const updatedRecords: PaymentRecord[] = [];
+
+  const nextAll = allRecords.map((rec) => {
+    if (!idSet.has(rec.id)) return rec;
+    if (rec.resiKey && rec.resiKey !== input.resi?.key) {
+      oldReceipts.set(rec.resiKey, rec.resiStorage);
+    }
+    const updated: PaymentRecord = {
+      ...rec,
+      status: nextStatus,
+      senderName: nextSenderName,
+      transferDate: nextTransferDate,
+      catatan: trimmedNote || rec.catatan,
+      resiKey: input.resi?.key ?? null,
+      resiFilename: input.resi?.filename ?? null,
+      resiMimeType: input.resi?.mimeType ?? null,
+      resiSize: input.resi?.size ?? null,
+      resiStorage: input.resi?.storage ?? null,
+      updatedAt: nowIso,
+    };
+    updatedRecords.push(updated);
+    return updated;
+  });
+
+  await writeLocalPayments(nextAll);
+
+  for (const [oldKey, oldStorage] of oldReceipts.entries()) {
+    await deleteReceiptIfUnusedLocal(nextAll, oldKey, oldStorage);
+  }
+
+  return {
+    records: updatedRecords,
+    storage: 'local_file',
+  };
 }
 
 export async function updatePaymentStatus(
@@ -772,7 +975,7 @@ export async function deletePayment(
         DELETE FROM public.payments WHERE id = ${id}::uuid
       `;
       if (existing?.resiKey) {
-        await deleteReceiptFromStorage(existing.resiKey, existing.resiStorage);
+        await deleteReceiptIfUnusedNeon(existing.resiKey, existing.resiStorage);
       }
       return { deleted: true, storage: 'neon' };
     } catch (err) {
@@ -785,7 +988,7 @@ export async function deletePayment(
   await writeLocalPayments(next);
 
   if (existing?.resiKey) {
-    await deleteReceiptFromStorage(existing.resiKey, existing.resiStorage);
+    await deleteReceiptIfUnusedLocal(next, existing.resiKey, existing.resiStorage);
   }
 
   return { deleted: next.length < records.length, storage: 'local_file' };
@@ -809,17 +1012,19 @@ export async function deletePaymentsBySourceFile(
         resi_storage: 's3' | 'local' | null;
       }>;
 
-      for (const t of targets) {
-        if (t.resi_key) {
-          await deleteReceiptFromStorage(t.resi_key, t.resi_storage);
-        }
-      }
-
       if (targets.length > 0) {
         await sql`
           DELETE FROM public.payments
           WHERE source_file_id = ${sourceFileId}::uuid
         `;
+      }
+
+      const checkedKeys = new Set<string>();
+      for (const t of targets) {
+        if (t.resi_key && !checkedKeys.has(t.resi_key)) {
+          checkedKeys.add(t.resi_key);
+          await deleteReceiptIfUnusedNeon(t.resi_key, t.resi_storage);
+        }
       }
 
       return targets.length;
@@ -832,13 +1037,16 @@ export async function deletePaymentsBySourceFile(
   const toDelete = records.filter((r) => r.sourceFileId === sourceFileId);
   const remaining = records.filter((r) => r.sourceFileId !== sourceFileId);
 
+  await writeLocalPayments(remaining);
+
+  const checkedLocalKeys = new Set<string>();
   for (const r of toDelete) {
-    if (r.resiKey) {
-      await deleteReceiptFromStorage(r.resiKey, r.resiStorage);
+    if (r.resiKey && !checkedLocalKeys.has(r.resiKey)) {
+      checkedLocalKeys.add(r.resiKey);
+      await deleteReceiptIfUnusedLocal(remaining, r.resiKey, r.resiStorage);
     }
   }
 
-  await writeLocalPayments(remaining);
   return toDelete.length;
 }
 
@@ -1037,16 +1245,21 @@ export async function syncPaymentsFromExcel(
             (!r.import_key || !incomingKeySet.has(r.import_key))
         );
         if (staleInSameFile.length > 0) {
-          for (const stale of staleInSameFile) {
-            if (stale.resi_key) {
-              await deleteReceiptFromStorage(stale.resi_key, stale.resi_storage);
-            }
-          }
           const deleteIds = staleInSameFile.map((r) => r.id);
           await sql`
             DELETE FROM public.payments
             WHERE id = ANY(${deleteIds}::uuid[])
           `;
+          const checkedKeys = new Set<string>();
+          for (const stale of staleInSameFile) {
+            if (stale.resi_key && !checkedKeys.has(stale.resi_key)) {
+              checkedKeys.add(stale.resi_key);
+              await deleteReceiptIfUnusedNeon(
+                stale.resi_key,
+                stale.resi_storage
+              );
+            }
+          }
           removedCount = staleInSameFile.length;
         }
       } else if (mode === 'replace' && prepared.length > 0) {
@@ -1165,15 +1378,23 @@ export async function syncPaymentsFromExcel(
     }
   }
 
+  await writeLocalPayments(updatedList);
+
   if (sourceFileId) {
     const staleInSameFile = existing.filter(
       (r) =>
         r.sourceFileId === sourceFileId &&
         (!r.importKey || !incomingKeySet.has(r.importKey))
     );
+    const checkedKeys = new Set<string>();
     for (const stale of staleInSameFile) {
-      if (stale.resiKey) {
-        await deleteReceiptFromStorage(stale.resiKey, stale.resiStorage);
+      if (stale.resiKey && !checkedKeys.has(stale.resiKey)) {
+        checkedKeys.add(stale.resiKey);
+        await deleteReceiptIfUnusedLocal(
+          updatedList,
+          stale.resiKey,
+          stale.resiStorage
+        );
       }
     }
     removedCount = staleInSameFile.length;
@@ -1182,8 +1403,6 @@ export async function syncPaymentsFromExcel(
       (r) => !r.importKey || !incomingKeySet.has(r.importKey)
     ).length;
   }
-
-  await writeLocalPayments(updatedList);
 
   return {
     storage: 'local_file',

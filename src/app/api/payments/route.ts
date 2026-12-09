@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  applyReceiptToPayments,
   deletePayment,
-  getPaymentById,
+  getPaymentsByIds,
   listPayments,
   normalizePaymentStatus,
   savePayment,
@@ -57,6 +58,7 @@ export async function POST(request: NextRequest) {
     const contentType = request.headers.get('content-type') || '';
 
     let id: string | undefined;
+    let ids: string[] = [];
     let rowNo: number | null | undefined;
     let date = '';
     let spv = '';
@@ -87,6 +89,20 @@ export async function POST(request: NextRequest) {
     if (contentType.includes('multipart/form-data')) {
       const formData = await request.formData();
       id = String(formData.get('id') || '').trim() || undefined;
+      const rawIds = String(formData.get('ids') || '').trim();
+      if (rawIds) {
+        try {
+          const parsed = JSON.parse(rawIds);
+          if (Array.isArray(parsed)) {
+            ids = parsed.map((v) => String(v || '').trim()).filter(Boolean);
+          }
+        } catch {
+          ids = rawIds
+            .split(',')
+            .map((v) => v.trim())
+            .filter(Boolean);
+        }
+      }
       quickResiOnly = String(formData.get('quickResiOnly') || '') === 'true';
 
       const rawRowNo = String(formData.get('rowNo') || '').trim();
@@ -122,6 +138,7 @@ export async function POST(request: NextRequest) {
     } else {
       const body = (await request.json()) as {
         id?: string;
+        ids?: string[];
         rowNo?: number | null;
         date?: string;
         spv?: string;
@@ -137,8 +154,13 @@ export async function POST(request: NextRequest) {
         transferDate?: string;
         catatan?: string;
         removeResi?: boolean;
+        quickResiOnly?: boolean;
       };
       id = body.id?.trim() || undefined;
+      if (Array.isArray(body.ids)) {
+        ids = body.ids.map((v) => String(v || '').trim()).filter(Boolean);
+      }
+      quickResiOnly = Boolean(body.quickResiOnly);
       rowNo = body.rowNo;
       date = String(body.date || '').trim();
       spv = String(body.spv || '')
@@ -182,15 +204,22 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // Mode cepat: hanya upload/lampirkan resi untuk record payment yang sudah ada (diizinkan untuk user & admin)
-    if (quickResiOnly && id) {
-      const existing = await getPaymentById(id);
-      if (!existing) {
+    // Mode cepat: hanya upload/lampirkan resi untuk 1 record atau seluruh grup tanggal (diizinkan untuk user & admin)
+    const targetIds = Array.from(
+      new Set([...ids, ...(id ? [id] : [])].filter(Boolean))
+    );
+    if (quickResiOnly && targetIds.length > 0) {
+      const existingList = await getPaymentsByIds(targetIds);
+      if (existingList.length === 0) {
         return NextResponse.json(
           { error: 'Data payment tidak ditemukan.' },
           { status: 404 }
         );
       }
+      const primary = existingList[0];
+      const resolvedSpv =
+        existingList.find((r) => r.spv)?.spv ?? primary.spv;
+
       const isAdminUser = !isNeonAuthConfigured() || user?.role === 'admin';
       if (removeResi && !isAdminUser) {
         return NextResponse.json(
@@ -212,38 +241,34 @@ export async function POST(request: NextRequest) {
           buffer,
           filename: rawResiFile.name || 'resi',
           mimeType: rawResiFile.type || 'application/octet-stream',
-          paymentCode: existing.kode,
-          spv: existing.spv,
-          canvasserName: existing.canvasserName,
-          paymentDate: existing.date,
+          paymentCode: primary.kode,
+          spv: resolvedSpv,
+          canvasserName: primary.canvasserName,
+          paymentDate: primary.date,
           senderName,
           transferDate,
-          productId: existing.productId,
+          productId: existingList.length === 1 ? primary.productId : '',
         });
       }
 
-      const result = await savePayment({
-        id: existing.id,
-        rowNo: existing.rowNo,
-        date: existing.date,
-        spv: existing.spv,
-        canvasserId: existing.canvasserId,
-        canvasserName: existing.canvasserName,
-        productId: existing.productId,
-        productName: existing.productName,
-        totalProduct: existing.totalProduct,
-        metode: existing.metode,
-        nominal: existing.nominal,
-        status: uploadedResi ? 'sudah_upload' : 'belum_upload',
-        senderName: uploadedResi ? senderName : existing.senderName,
-        transferDate: uploadedResi ? transferDate : existing.transferDate,
-        catatan: catatan || existing.catatan,
+      const batchResult = await applyReceiptToPayments({
+        ids: existingList.map((r) => r.id),
+        senderName: uploadedResi ? senderName : primary.senderName,
+        transferDate: uploadedResi ? transferDate : primary.transferDate,
+        catatan,
         resi: uploadedResi,
         removeResi,
-        createdById: user?.id ?? null,
-        createdByName: user?.name || existing.createdByName || 'Admin',
       });
-      return NextResponse.json(result, { status: 200 });
+
+      return NextResponse.json(
+        {
+          record: batchResult.records[0] ?? primary,
+          records: batchResult.records,
+          updatedCount: batchResult.records.length,
+          storage: batchResult.storage,
+        },
+        { status: 200 }
+      );
     }
 
     // Tambah / Edit data payment lengkap hanya untuk Admin

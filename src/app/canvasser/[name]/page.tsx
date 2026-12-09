@@ -12,7 +12,9 @@ import {
 } from 'lucide-react';
 import { AppShell } from '@/components/app-shell';
 import { ProviderBadge, JenisBadge } from '@/components/ui/badges';
+import { PaginationBar } from '@/components/ui/pagination-bar';
 import { QrCodeModal } from '@/components/qr-code-modal';
+import { usePagination } from '@/hooks/use-pagination';
 import { useStockDataset } from '@/hooks/use-stock';
 import { formatNumber } from '@/lib/utils';
 import type { SerialNumberItem } from '@/types/stock';
@@ -25,7 +27,7 @@ export default function CanvasserDetailPage({
   const { name } = use(params);
   const canvasserName = decodeURIComponent(name);
 
-  const { data, isLoading } = useStockDataset();
+  const { data, isLoading, isFetching, refetch } = useStockDataset();
   const [search, setSearch] = useState('');
   const [qrState, setQrState] = useState<{
     open: boolean;
@@ -57,6 +59,8 @@ export default function CanvasserDetailPage({
     if (!q) return products;
     return products.filter((p) => p.nama.toLowerCase().includes(q));
   }, [products, search]);
+
+  const productPagination = usePagination(filtered, { resetKey: search });
 
   return (
     <AppShell
@@ -157,7 +161,7 @@ export default function CanvasserDetailPage({
                   </td>
                 </tr>
               ) : (
-                filtered.map((p) => {
+                productPagination.paginatedItems.map((p) => {
                   const alokasiItems = p.items.filter(
                     (i) => i.status === 'Alokasi'
                   );
@@ -215,6 +219,17 @@ export default function CanvasserDetailPage({
             </tbody>
           </table>
         </div>
+
+        <PaginationBar
+          currentPage={productPagination.currentPage}
+          totalPages={productPagination.totalPages}
+          totalItems={productPagination.totalItems}
+          pageSize={productPagination.pageSize}
+          onPageChange={productPagination.setPage}
+          onPageSizeChange={productPagination.setPageSize}
+          onRefresh={() => void refetch()}
+          isRefreshing={isFetching}
+        />
       </section>
 
       <QrCodeModal

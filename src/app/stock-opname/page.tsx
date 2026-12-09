@@ -15,7 +15,9 @@ import {
 } from 'lucide-react';
 import { AppShell } from '@/components/app-shell';
 import { Modal } from '@/components/ui/modal';
+import { PaginationBar } from '@/components/ui/pagination-bar';
 import { useConfirm, useToast } from '@/components/providers';
+import { usePagination } from '@/hooks/use-pagination';
 import {
   useDeleteStockOpname,
   useSaveStockOpname,
@@ -43,7 +45,12 @@ export default function StockOpnamePage() {
   const [filterDate, setFilterDate] = useState('');
   const [filterLocation, setFilterLocation] = useState('All');
 
-  const { data: opnameData, isLoading } = useStockOpnames({
+  const {
+    data: opnameData,
+    isLoading,
+    isFetching,
+    refetch: refetchOpnames,
+  } = useStockOpnames({
     date: filterDate,
     location: filterLocation,
   });
@@ -250,7 +257,14 @@ export default function StockOpnamePage() {
     );
   }, [rows, soSearch]);
 
-  const records = opnameData?.records ?? [];
+  const records = useMemo(
+    () => opnameData?.records ?? [],
+    [opnameData?.records]
+  );
+
+  const opnamePagination = usePagination(records, {
+    resetKey: `${filterDate}|${filterLocation}`,
+  });
 
   return (
     <AppShell
@@ -375,7 +389,7 @@ export default function StockOpnamePage() {
                   </td>
                 </tr>
               ) : (
-                records.map((rec) => {
+                opnamePagination.paginatedItems.map((rec) => {
                   const totalSistem = rec.items.reduce(
                     (sum, i) => sum + i.system,
                     0
@@ -443,6 +457,17 @@ export default function StockOpnamePage() {
             </tbody>
           </table>
         </div>
+
+        <PaginationBar
+          currentPage={opnamePagination.currentPage}
+          totalPages={opnamePagination.totalPages}
+          totalItems={opnamePagination.totalItems}
+          pageSize={opnamePagination.pageSize}
+          onPageChange={opnamePagination.setPage}
+          onPageSizeChange={opnamePagination.setPageSize}
+          onRefresh={() => void refetchOpnames()}
+          isRefreshing={isFetching}
+        />
       </section>
 
       {/* Modal Input / Edit Lembar SO */}

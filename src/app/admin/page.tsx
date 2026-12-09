@@ -29,7 +29,9 @@ import {
 import { useQueryClient } from '@tanstack/react-query';
 import { AppShell } from '@/components/app-shell';
 import { AdminUsersTab } from '@/components/admin-users-tab';
+import { PaginationBar } from '@/components/ui/pagination-bar';
 import { useConfirm, useToast } from '@/components/providers';
+import { usePagination } from '@/hooks/use-pagination';
 import {
   useAdminExcelFiles,
   useAdminSyncLogs,
@@ -113,11 +115,34 @@ export default function AdminDataPage() {
   const isAdmin =
     !authStatus?.authConfigured || authStatus?.user?.role === 'admin';
 
-  const { data: stockData, isLoading: stockLoading } = useStockDataset();
-  const { data: paymentData, isLoading: paymentLoading } = usePayments({});
-  const { data: opnameData, isLoading: opnameLoading } = useStockOpnames({});
-  const { data: excelFilesData } = useAdminExcelFiles(Boolean(isAdmin));
-  const { data: logData } = useAdminSyncLogs(Boolean(isAdmin));
+  const {
+    data: stockData,
+    isLoading: stockLoading,
+    isFetching: stockFetching,
+    refetch: refetchStock,
+  } = useStockDataset();
+  const {
+    data: paymentData,
+    isLoading: paymentLoading,
+    isFetching: paymentFetching,
+    refetch: refetchPayments,
+  } = usePayments({});
+  const {
+    data: opnameData,
+    isLoading: opnameLoading,
+    isFetching: opnameFetching,
+    refetch: refetchOpnames,
+  } = useStockOpnames({});
+  const {
+    data: excelFilesData,
+    isFetching: excelFilesFetching,
+    refetch: refetchExcelFiles,
+  } = useAdminExcelFiles(Boolean(isAdmin));
+  const {
+    data: logData,
+    isFetching: syncLogsFetching,
+    refetch: refetchSyncLogs,
+  } = useAdminSyncLogs(Boolean(isAdmin));
   const deletePaymentMutation = useDeletePayment();
   const deleteExcelFileMutation = useDeleteExcelFile();
 
@@ -300,6 +325,23 @@ export default function AdminDataPage() {
         log.source.toLowerCase().includes(q)
     );
   }, [syncLogs, logSearchQuery]);
+
+  const excelFilesPagination = usePagination(excelFiles);
+  const syncLogsPagination = usePagination(filteredSyncLogs, {
+    resetKey: logSearchQuery,
+  });
+  const paymentsPagination = usePagination(filteredPayments, {
+    resetKey: `${searchQuery}|${selectedFileId}|${paymentSpvFilter}|${paymentStatusFilter}`,
+  });
+  const gudangPagination = usePagination(filteredGudang, {
+    resetKey: searchQuery,
+  });
+  const canvasserPagination = usePagination(filteredCanvasser, {
+    resetKey: searchQuery,
+  });
+  const opnamesPagination = usePagination(filteredOpnames, {
+    resetKey: searchQuery,
+  });
 
   const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1088,12 +1130,12 @@ export default function AdminDataPage() {
                 Belum ada data payment. Upload file Excel di tab File Excel Root.
               </p>
             ) : (
-              filteredPayments.map((rec, idx) => (
+              paymentsPagination.paginatedItems.map((rec, idx) => (
                 <div key={rec.id} className="space-y-2 p-3.5 text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-[11px]">
                       <span className="rounded-md bg-[var(--bg-page)] px-2 py-0.5 font-mono font-bold text-[var(--text-secondary)]">
-                        #{rec.rowNo ?? idx + 1}
+                        #{rec.rowNo ?? paymentsPagination.startIndex + idx + 1}
                       </span>
                       <span className="font-mono text-[var(--text-muted)]">
                         {rec.date}
@@ -1202,13 +1244,13 @@ export default function AdminDataPage() {
                     </td>
                   </tr>
                 ) : (
-                  filteredPayments.map((rec, idx) => (
+                  paymentsPagination.paginatedItems.map((rec, idx) => (
                     <tr
                       key={rec.id}
                       className="transition hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
                     >
                       <td className="px-4 py-2.5 text-[var(--text-muted)]">
-                        {rec.rowNo ?? idx + 1}
+                        {rec.rowNo ?? paymentsPagination.startIndex + idx + 1}
                       </td>
                       <td className="px-3 py-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
                         {rec.date}
@@ -1278,6 +1320,17 @@ export default function AdminDataPage() {
               </tbody>
             </table>
           </div>
+
+          <PaginationBar
+            currentPage={paymentsPagination.currentPage}
+            totalPages={paymentsPagination.totalPages}
+            totalItems={paymentsPagination.totalItems}
+            pageSize={paymentsPagination.pageSize}
+            onPageChange={paymentsPagination.setPage}
+            onPageSizeChange={paymentsPagination.setPageSize}
+            onRefresh={() => void refetchPayments()}
+            isRefreshing={paymentFetching}
+          />
         </section>
       )}
 
@@ -1325,9 +1378,9 @@ export default function AdminDataPage() {
                 Belum ada data stok gudang.
               </p>
             ) : (
-              filteredGudang.map((g, idx) => (
+              gudangPagination.paginatedItems.map((g, idx) => (
                 <div
-                  key={`m-g-${g.nama}-${idx}`}
+                  key={`m-g-${g.nama}-${gudangPagination.startIndex + idx}`}
                   className="flex items-center justify-between gap-3 px-4 py-3 text-xs"
                 >
                   <div className="min-w-0">
@@ -1385,13 +1438,13 @@ export default function AdminDataPage() {
                     </td>
                   </tr>
                 ) : (
-                  filteredGudang.map((g, idx) => (
+                  gudangPagination.paginatedItems.map((g, idx) => (
                     <tr
-                      key={`${g.nama}-${idx}`}
+                      key={`${g.nama}-${gudangPagination.startIndex + idx}`}
                       className="transition hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
                     >
                       <td className="px-4 py-2.5 text-[var(--text-muted)]">
-                        {idx + 1}
+                        {gudangPagination.startIndex + idx + 1}
                       </td>
                       <td className="px-3 py-2.5 font-medium text-[var(--text-primary)]">
                         {g.nama}
@@ -1414,6 +1467,17 @@ export default function AdminDataPage() {
               </tbody>
             </table>
           </div>
+
+          <PaginationBar
+            currentPage={gudangPagination.currentPage}
+            totalPages={gudangPagination.totalPages}
+            totalItems={gudangPagination.totalItems}
+            pageSize={gudangPagination.pageSize}
+            onPageChange={gudangPagination.setPage}
+            onPageSizeChange={gudangPagination.setPageSize}
+            onRefresh={() => void refetchStock()}
+            isRefreshing={stockFetching}
+          />
         </section>
       )}
 
@@ -1453,7 +1517,7 @@ export default function AdminDataPage() {
                 Belum ada data SN canvasser.
               </p>
             ) : (
-              filteredCanvasser.map((c, idx) => {
+              canvasserPagination.paginatedItems.map((c, idx) => {
                 const alokasi = c.items.filter(
                   (i) => i.status === 'Alokasi'
                 ).length;
@@ -1462,7 +1526,7 @@ export default function AdminDataPage() {
                 ).length;
                 return (
                   <div
-                    key={`m-c-${c.canvasser}-${c.nama}-${idx}`}
+                    key={`m-c-${c.canvasser}-${c.nama}-${canvasserPagination.startIndex + idx}`}
                     className="space-y-2 px-4 py-3 text-xs"
                   >
                     <div className="flex items-start justify-between gap-2">
@@ -1546,7 +1610,7 @@ export default function AdminDataPage() {
                     </td>
                   </tr>
                 ) : (
-                  filteredCanvasser.map((c, idx) => {
+                  canvasserPagination.paginatedItems.map((c, idx) => {
                     const alokasi = c.items.filter(
                       (i) => i.status === 'Alokasi'
                     ).length;
@@ -1555,7 +1619,7 @@ export default function AdminDataPage() {
                     ).length;
                     return (
                       <tr
-                        key={`${c.canvasser}-${c.nama}-${idx}`}
+                        key={`${c.canvasser}-${c.nama}-${canvasserPagination.startIndex + idx}`}
                         className="transition hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
                       >
                         <td className="px-4 py-2.5 font-semibold text-[var(--brand-primary)]">
@@ -1588,6 +1652,17 @@ export default function AdminDataPage() {
               </tbody>
             </table>
           </div>
+
+          <PaginationBar
+            currentPage={canvasserPagination.currentPage}
+            totalPages={canvasserPagination.totalPages}
+            totalItems={canvasserPagination.totalItems}
+            pageSize={canvasserPagination.pageSize}
+            onPageChange={canvasserPagination.setPage}
+            onPageSizeChange={canvasserPagination.setPageSize}
+            onRefresh={() => void refetchStock()}
+            isRefreshing={stockFetching}
+          />
         </section>
       )}
 
@@ -1635,7 +1710,7 @@ export default function AdminDataPage() {
                 Belum ada dokumen Stock Opname.
               </p>
             ) : (
-              filteredOpnames.map((rec) => {
+              opnamesPagination.paginatedItems.map((rec) => {
                 const sys = rec.items.reduce((s, i) => s + i.system, 0);
                 const phys = rec.items.reduce((s, i) => s + i.physical, 0);
                 return (
@@ -1722,7 +1797,7 @@ export default function AdminDataPage() {
                     </td>
                   </tr>
                 ) : (
-                  filteredOpnames.map((rec) => {
+                  opnamesPagination.paginatedItems.map((rec) => {
                     const sys = rec.items.reduce((s, i) => s + i.system, 0);
                     const phys = rec.items.reduce((s, i) => s + i.physical, 0);
                     return (
@@ -1767,6 +1842,17 @@ export default function AdminDataPage() {
               </tbody>
             </table>
           </div>
+
+          <PaginationBar
+            currentPage={opnamesPagination.currentPage}
+            totalPages={opnamesPagination.totalPages}
+            totalItems={opnamesPagination.totalItems}
+            pageSize={opnamesPagination.pageSize}
+            onPageChange={opnamesPagination.setPage}
+            onPageSizeChange={opnamesPagination.setPageSize}
+            onRefresh={() => void refetchOpnames()}
+            isRefreshing={opnameFetching}
+          />
         </section>
       )}
 
@@ -1795,7 +1881,7 @@ export default function AdminDataPage() {
                   form atas untuk membuat root file baru.
                 </p>
               ) : (
-                excelFiles.map((file) => (
+                excelFilesPagination.paginatedItems.map((file) => (
                   <div key={`m-rf-${file.id}`} className="space-y-2.5 p-4 text-xs">
                     <div className="flex items-start gap-2.5">
                       <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">
@@ -1904,7 +1990,7 @@ export default function AdminDataPage() {
                       </td>
                     </tr>
                   ) : (
-                    excelFiles.map((file) => (
+                    excelFilesPagination.paginatedItems.map((file) => (
                       <tr
                         key={file.id}
                         className="transition hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
@@ -1993,6 +2079,17 @@ export default function AdminDataPage() {
                 </tbody>
               </table>
             </div>
+
+            <PaginationBar
+              currentPage={excelFilesPagination.currentPage}
+              totalPages={excelFilesPagination.totalPages}
+              totalItems={excelFilesPagination.totalItems}
+              pageSize={excelFilesPagination.pageSize}
+              onPageChange={excelFilesPagination.setPage}
+              onPageSizeChange={excelFilesPagination.setPageSize}
+              onRefresh={() => void refetchExcelFiles()}
+              isRefreshing={excelFilesFetching}
+            />
           </section>
 
           {/* Tabel 2: Riwayat Log Aktivitas Upload & Hapus */}
@@ -2025,7 +2122,7 @@ export default function AdminDataPage() {
                   Belum ada aktivitas upload atau hapus file Excel.
                 </p>
               ) : (
-                filteredSyncLogs.map((log) => (
+                syncLogsPagination.paginatedItems.map((log) => (
                   <div key={`m-log-${log.id}`} className="space-y-1.5 p-3.5 text-xs">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-[10px] text-[var(--text-muted)]">
@@ -2095,7 +2192,7 @@ export default function AdminDataPage() {
                       </td>
                     </tr>
                   ) : (
-                    filteredSyncLogs.map((log) => (
+                    syncLogsPagination.paginatedItems.map((log) => (
                       <tr
                         key={log.id}
                         className="transition hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
@@ -2145,6 +2242,17 @@ export default function AdminDataPage() {
                 </tbody>
               </table>
             </div>
+
+            <PaginationBar
+              currentPage={syncLogsPagination.currentPage}
+              totalPages={syncLogsPagination.totalPages}
+              totalItems={syncLogsPagination.totalItems}
+              pageSize={syncLogsPagination.pageSize}
+              onPageChange={syncLogsPagination.setPage}
+              onPageSizeChange={syncLogsPagination.setPageSize}
+              onRefresh={() => void refetchSyncLogs()}
+              isRefreshing={syncLogsFetching}
+            />
           </section>
         </div>
       )}

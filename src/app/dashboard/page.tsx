@@ -20,14 +20,16 @@ import {
   JenisBadge,
   TipeBadge,
 } from '@/components/ui/badges';
+import { PaginationBar } from '@/components/ui/pagination-bar';
 import { QrCodeModal } from '@/components/qr-code-modal';
+import { usePagination } from '@/hooks/use-pagination';
 import { useStockDataset } from '@/hooks/use-stock';
 import { exportCanvasserToExcel, exportGudangToExcel } from '@/lib/excel';
 import { cn, formatNumber } from '@/lib/utils';
 import type { SerialNumberItem } from '@/types/stock';
 
 export default function DashboardPage() {
-  const { data, isLoading } = useStockDataset();
+  const { data, isLoading, isFetching, refetch } = useStockDataset();
   const [gudangExpanded, setGudangExpanded] = useState(true);
   const [gudangSearch, setGudangSearch] = useState('');
   const [canvasserSearch, setCanvasserSearch] = useState('');
@@ -89,6 +91,13 @@ export default function DashboardPage() {
         p.provider.toLowerCase().includes(q)
     );
   }, [canvasserProducts, canvasserSearch]);
+
+  const gudangPagination = usePagination(filteredGudang, {
+    resetKey: gudangSearch,
+  });
+  const canvasserPagination = usePagination(filteredCanvasser, {
+    resetKey: canvasserSearch,
+  });
 
   return (
     <AppShell
@@ -223,6 +232,7 @@ export default function DashboardPage() {
         </div>
 
         {gudangExpanded && (
+          <>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
               <thead>
@@ -246,7 +256,7 @@ export default function DashboardPage() {
                     </td>
                   </tr>
                 ) : (
-                  filteredGudang.map((p) => {
+                  gudangPagination.paginatedItems.map((p) => {
                     const snItems = data?.gudangSerialNumbers[p.nama] ?? [];
                     return (
                       <tr
@@ -296,6 +306,17 @@ export default function DashboardPage() {
               </tbody>
             </table>
           </div>
+          <PaginationBar
+            currentPage={gudangPagination.currentPage}
+            totalPages={gudangPagination.totalPages}
+            totalItems={gudangPagination.totalItems}
+            pageSize={gudangPagination.pageSize}
+            onPageChange={gudangPagination.setPage}
+            onPageSizeChange={gudangPagination.setPageSize}
+            onRefresh={() => void refetch()}
+            isRefreshing={isFetching}
+          />
+          </>
         )}
       </section>
 
@@ -353,7 +374,7 @@ export default function DashboardPage() {
                   </td>
                 </tr>
               ) : (
-                filteredCanvasser.map((p) => {
+                canvasserPagination.paginatedItems.map((p) => {
                   const alokasi = p.items.filter(
                     (i) => i.status === 'Alokasi'
                   ).length;
@@ -399,6 +420,17 @@ export default function DashboardPage() {
             </tbody>
           </table>
         </div>
+
+        <PaginationBar
+          currentPage={canvasserPagination.currentPage}
+          totalPages={canvasserPagination.totalPages}
+          totalItems={canvasserPagination.totalItems}
+          pageSize={canvasserPagination.pageSize}
+          onPageChange={canvasserPagination.setPage}
+          onPageSizeChange={canvasserPagination.setPageSize}
+          onRefresh={() => void refetch()}
+          isRefreshing={isFetching}
+        />
       </section>
 
       <QrCodeModal

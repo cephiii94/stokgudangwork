@@ -16,7 +16,9 @@ import {
   Save,
 } from 'lucide-react';
 import { Modal } from '@/components/ui/modal';
+import { PaginationBar } from '@/components/ui/pagination-bar';
 import { useConfirm, useToast } from '@/components/providers';
+import { usePagination } from '@/hooks/use-pagination';
 import {
   useAdminUsers,
   useCreateAdminUser,
@@ -60,7 +62,7 @@ export function AdminUsersTab({
 }: AdminUsersTabProps) {
   const { showToast } = useToast();
   const confirm = useConfirm();
-  const { data, isLoading } = useAdminUsers(true);
+  const { data, isLoading, isFetching, refetch } = useAdminUsers(true);
   const createMutation = useCreateAdminUser();
   const updateMutation = useUpdateAdminUser();
   const deleteMutation = useDeleteAdminUser();
@@ -94,6 +96,8 @@ export function AdminUsersTab({
         u.role.toLowerCase().includes(q)
     );
   }, [users, search]);
+
+  const usersPagination = usePagination(filteredUsers, { resetKey: search });
 
   const openCreateModal = () => {
     setEditingUser(null);
@@ -255,7 +259,7 @@ export function AdminUsersTab({
             membuat akun SPV / Canvasser.
           </p>
         ) : (
-          filteredUsers.map((u) => {
+          usersPagination.paginatedItems.map((u) => {
             const meta = ROLE_META[u.role] ?? ROLE_META.canvasser;
             const RoleIcon = meta.icon;
             const isSelf = currentUserId === u.id;
@@ -360,7 +364,7 @@ export function AdminUsersTab({
                 </td>
               </tr>
             ) : (
-              filteredUsers.map((u) => {
+              usersPagination.paginatedItems.map((u) => {
                 const meta = ROLE_META[u.role] ?? ROLE_META.canvasser;
                 const RoleIcon = meta.icon;
                 const isSelf = currentUserId === u.id;
@@ -441,6 +445,17 @@ export function AdminUsersTab({
           </tbody>
         </table>
       </div>
+
+      <PaginationBar
+        currentPage={usersPagination.currentPage}
+        totalPages={usersPagination.totalPages}
+        totalItems={usersPagination.totalItems}
+        pageSize={usersPagination.pageSize}
+        onPageChange={usersPagination.setPage}
+        onPageSizeChange={usersPagination.setPageSize}
+        onRefresh={() => void refetch()}
+        isRefreshing={isFetching}
+      />
 
       {/* Modal Tambah / Edit User */}
       <Modal

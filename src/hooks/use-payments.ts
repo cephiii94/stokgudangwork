@@ -59,7 +59,12 @@ export function useSavePayment() {
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Gagal menyimpan payment');
-      return json as { record: PaymentRecord; storage: 'neon' | 'local_file' };
+      return json as {
+        record: PaymentRecord;
+        records?: PaymentRecord[];
+        updatedCount?: number;
+        storage: 'neon' | 'local_file';
+      };
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['payments'] });
@@ -80,7 +85,12 @@ export function useUpdatePaymentStatus() {
       if (!res.ok) {
         throw new Error(json.error || 'Gagal memperbarui status payment');
       }
-      return json as { record: PaymentRecord; storage: 'neon' | 'local_file' };
+      return json as {
+        record: PaymentRecord;
+        records?: PaymentRecord[];
+        updatedCount?: number;
+        storage: 'neon' | 'local_file';
+      };
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['payments'] });

@@ -26,10 +26,14 @@ import {
   UserCheck,
   SlidersHorizontal,
   ChevronDown,
+  ChevronRight,
+  Layers,
 } from 'lucide-react';
 import { AppShell } from '@/components/app-shell';
 import { Modal } from '@/components/ui/modal';
+import { PaginationBar } from '@/components/ui/pagination-bar';
 import { useConfirm, useToast } from '@/components/providers';
+import { usePagination } from '@/hooks/use-pagination';
 import { useStockDataset } from '@/hooks/use-stock';
 import { useAuthStatus } from '@/hooks/use-auth-status';
 import {
@@ -40,6 +44,31 @@ import {
 import { exportPaymentsToExcel } from '@/lib/excel';
 import { cn, formatNumber, formatRupiah } from '@/lib/utils';
 import type { PaymentRecord, PaymentStatus } from '@/types/stock';
+
+interface PaymentDateGroup {
+  groupKey: string;
+  date: string;
+  spv: string;
+  canvasserId: string;
+  canvasserName: string;
+  records: PaymentRecord[];
+  productCount: number;
+  totalProductQty: number;
+  totalNominal: number;
+  status: PaymentStatus;
+  uploadedRecordCount: number;
+  isPartialUpload: boolean;
+  primaryResiRecord: PaymentRecord | null;
+  senderName: string;
+  transferDate: string | null;
+  catatan: string;
+  firstRowNo: number | null;
+}
+
+function buildPaymentGroupKey(rec: PaymentRecord): string {
+  const canvPart = (rec.canvasserId || rec.canvasserName).trim().toLowerCase();
+  return `${rec.date}::${canvPart}`;
+}
 
 const PAYMENT_METHODS = ['Transfer Bank', 'QRIS', 'Tunai', 'Giro'] as const;
 
@@ -147,7 +176,12 @@ export default function PaymentPage() {
 
   // Ambil data per tanggal, lalu filter SPV/Canvasser/Status/Search secara instan di client
   // agar dropdown SPV & counter tab status mobile selalu akurat tanpa kedip loading
-  const { data: paymentData, isLoading } = usePayments({
+  const {
+    data: paymentData,
+    isLoading,
+    isFetching,
+    refetch: refetchPayments,
+  } = usePayments({
     date: filterDate,
   });
 
@@ -174,19 +208,22 @@ export default function PaymentPage() {
   const [resiFile, setResiFile] = useState<File | null>(null);
   const [removeExistingResi, setRemoveExistingResi] = useState(false);
 
-  // Quick Upload Resi Modal State (1-klik upload resi untuk baris dari Excel)
-  const [quickResiRecord, setQuickResiRecord] = useState<PaymentRecord | null>(
-    null
-  );
+  // Detail Modal State (daftar produk & qty per Canvasser + Tanggal)
+  const [detailGroupKey, setDetailGroupKey] = useState<string | null>(null);
+
+  // Quick Upload Resi Modal State (1 resi otomatis untuk semua produk di tanggal tsb)
+  const [quickResiGroup, setQuickResiGroup] =
+    useState<PaymentDateGroup | null>(null);
   const [quickResiFile, setQuickResiFile] = useState<File | null>(null);
   const [quickSenderName, setQuickSenderName] = useState('');
   const [quickTransferDate, setQuickTransferDate] = useState('');
   const [quickResiNote, setQuickResiNote] = useState('');
 
   // Preview Resi Modal State
-  const [previewRecord, setPreviewRecord] = useState<PaymentRecord | null>(
-    null
-  );
+  const [previewTarget, setPreviewTarget] = useState<{
+    record: PaymentRecord;
+    group?: PaymentDateGroup;
+  } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewData, setPreviewData] = useState<{
     url: string;
@@ -246,71 +283,191 @@ export default function PaymentPage() {
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [stockData?.canvasserProducts, rawRecords, filterSpv]);
 
-  const baseFilteredRecords = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return rawRecords.filter((r) => {
-      if (filterSpv !== 'All' && r.spv !== filterSpv) return false;
+  // Gabungkan data per Canvasser + Tanggal agar 1 baris = 1 tagihan harian per canvasser
+  const allDateGroups = useMemo<PaymentDateGroup[]>(() => {
+    const map = new Map<string, PaymentRecord[]>();
+
+    for (const r of rawRecords) {
+      if (filterSpv !== 'All' && r.spv !== filterSpv) continue;
       if (filterCanvasser !== 'All' && r.canvasserName !== filterCanvasser) {
-        return false;
+        continue;
       }
-      if (!q) return true;
-      return (
-        r.spv.toLowerCase().includes(q) ||
-        r.senderName.toLowerCase().includes(q) ||
-        r.canvasserName.toLowerCase().includes(q) ||
-        r.canvasserId.toLowerCase().includes(q) ||
-        r.productName.toLowerCase().includes(q) ||
-        r.productId.toLowerCase().includes(q) ||
-        r.kode.toLowerCase().includes(q)
+      const key = buildPaymentGroupKey(r);
+      const list = map.get(key);
+      if (list) list.push(r);
+      else map.set(key, [r]);
+    }
+
+    const groups: PaymentDateGroup[] = [];
+    for (const [groupKey, items] of map.entries()) {
+      const sortedItems = [...items].sort((a, b) => {
+        const noA = a.rowNo ?? 999999;
+        const noB = b.rowNo ?? 999999;
+        if (noA !== noB) return noA - noB;
+        return (a.productName || '').localeCompare(b.productName || '');
+      });
+
+      const first = sortedItems[0];
+      let totalProductQty = 0;
+      let totalNominal = 0;
+      let uploadedRecordCount = 0;
+      let primaryResiRecord: PaymentRecord | null = null;
+      let spvVal = '';
+      let canvasserIdVal = '';
+      let senderNameVal = '';
+      let transferDateVal: string | null = null;
+      let catatanVal = '';
+      let firstRowNo: number | null = null;
+
+      for (const item of sortedItems) {
+        totalProductQty += item.totalProduct;
+        totalNominal += item.nominal;
+        if (item.status === 'sudah_upload' || Boolean(item.resiKey)) {
+          uploadedRecordCount += 1;
+        }
+        if (!primaryResiRecord && item.resiKey) {
+          primaryResiRecord = item;
+        }
+        if (!spvVal && item.spv) spvVal = item.spv;
+        if (!canvasserIdVal && item.canvasserId) {
+          canvasserIdVal = item.canvasserId;
+        }
+        if (!senderNameVal && item.senderName) senderNameVal = item.senderName;
+        if (!transferDateVal && item.transferDate) {
+          transferDateVal = item.transferDate;
+        }
+        if (!catatanVal && item.catatan) catatanVal = item.catatan;
+        if (
+          item.rowNo !== null &&
+          (firstRowNo === null || item.rowNo < firstRowNo)
+        ) {
+          firstRowNo = item.rowNo;
+        }
+      }
+
+      const allUploaded =
+        sortedItems.length > 0 && uploadedRecordCount === sortedItems.length;
+      const isPartialUpload =
+        uploadedRecordCount > 0 && uploadedRecordCount < sortedItems.length;
+
+      groups.push({
+        groupKey,
+        date: first.date,
+        spv: spvVal,
+        canvasserId: canvasserIdVal,
+        canvasserName: first.canvasserName,
+        records: sortedItems,
+        productCount: sortedItems.length,
+        totalProductQty,
+        totalNominal,
+        status: allUploaded ? 'sudah_upload' : 'belum_upload',
+        uploadedRecordCount,
+        isPartialUpload,
+        primaryResiRecord,
+        senderName: primaryResiRecord?.senderName || senderNameVal,
+        transferDate: primaryResiRecord?.transferDate || transferDateVal,
+        catatan: primaryResiRecord?.catatan || catatanVal,
+        firstRowNo,
+      });
+    }
+
+    groups.sort((a, b) => {
+      if (a.date !== b.date) return b.date.localeCompare(a.date);
+      const noA = a.firstRowNo ?? 999999;
+      const noB = b.firstRowNo ?? 999999;
+      if (noA !== noB) return noA - noB;
+      return a.canvasserName.localeCompare(b.canvasserName);
+    });
+
+    return groups;
+  }, [rawRecords, filterSpv, filterCanvasser]);
+
+  const baseFilteredGroups = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return allDateGroups;
+    return allDateGroups.filter((g) => {
+      if (
+        g.date.toLowerCase().includes(q) ||
+        g.spv.toLowerCase().includes(q) ||
+        g.senderName.toLowerCase().includes(q) ||
+        g.canvasserName.toLowerCase().includes(q) ||
+        g.canvasserId.toLowerCase().includes(q)
+      ) {
+        return true;
+      }
+      return g.records.some(
+        (r) =>
+          r.productName.toLowerCase().includes(q) ||
+          r.productId.toLowerCase().includes(q) ||
+          r.kode.toLowerCase().includes(q)
       );
     });
-  }, [rawRecords, filterSpv, filterCanvasser, searchQuery]);
+  }, [allDateGroups, searchQuery]);
 
   const statusTabCounts = useMemo(() => {
     let sudah = 0;
     let belum = 0;
-    for (const r of baseFilteredRecords) {
-      if (r.status === 'sudah_upload') sudah++;
+    for (const g of baseFilteredGroups) {
+      if (g.status === 'sudah_upload') sudah++;
       else belum++;
     }
     return {
-      all: baseFilteredRecords.length,
+      all: baseFilteredGroups.length,
       belum,
       sudah,
     };
-  }, [baseFilteredRecords]);
+  }, [baseFilteredGroups]);
 
-  const records = useMemo(() => {
-    if (filterStatus === 'All') return baseFilteredRecords;
-    return baseFilteredRecords.filter((r) => r.status === filterStatus);
-  }, [baseFilteredRecords, filterStatus]);
+  const groupedPayments = useMemo(() => {
+    if (filterStatus === 'All') return baseFilteredGroups;
+    return baseFilteredGroups.filter((g) => g.status === filterStatus);
+  }, [baseFilteredGroups, filterStatus]);
+
+  const filteredRecordsForExport = useMemo(
+    () => groupedPayments.flatMap((g) => g.records),
+    [groupedPayments]
+  );
+
+  const detailGroup = useMemo(() => {
+    if (!detailGroupKey) return null;
+    return (
+      allDateGroups.find((g) => g.groupKey === detailGroupKey) ?? null
+    );
+  }, [allDateGroups, detailGroupKey]);
+
+  const paymentPagination = usePagination(groupedPayments, {
+    resetKey: `${filterDate}|${filterSpv}|${filterCanvasser}|${filterStatus}|${searchQuery}`,
+  });
 
   const stats = useMemo(() => {
     let totalNominal = 0;
     let totalProductQty = 0;
+    let totalItemRows = 0;
     let sudahUploadCount = 0;
     let belumUploadCount = 0;
     let belumUploadNominal = 0;
 
-    for (const r of records) {
-      totalNominal += r.nominal;
-      totalProductQty += r.totalProduct;
-      if (r.status === 'sudah_upload') {
+    for (const g of groupedPayments) {
+      totalNominal += g.totalNominal;
+      totalProductQty += g.totalProductQty;
+      totalItemRows += g.productCount;
+      if (g.status === 'sudah_upload') {
         sudahUploadCount += 1;
       } else {
         belumUploadCount += 1;
-        belumUploadNominal += r.nominal;
+        belumUploadNominal += g.totalNominal;
       }
     }
 
     return {
       totalNominal,
       totalProductQty,
+      totalItemRows,
       sudahUploadCount,
       belumUploadCount,
       belumUploadNominal,
     };
-  }, [records]);
+  }, [groupedPayments]);
 
   const validateReceiptFile = (file: File): boolean => {
     const allowed = [
@@ -330,12 +487,17 @@ export default function PaymentPage() {
     return true;
   };
 
-  const openCreateModal = () => {
+  const openCreateModal = (preset?: {
+    date?: string;
+    spv?: string;
+    canvasserId?: string;
+    canvasserName?: string;
+  }) => {
     setEditingRecord(null);
-    setDate(new Date().toISOString().slice(0, 10));
-    setSpv(spvOptions[0] ?? '');
-    setCanvasserId('');
-    setCanvasserName(canvasserOptions[0] ?? '');
+    setDate(preset?.date || new Date().toISOString().slice(0, 10));
+    setSpv(preset?.spv ?? spvOptions[0] ?? '');
+    setCanvasserId(preset?.canvasserId ?? '');
+    setCanvasserName(preset?.canvasserName ?? canvasserOptions[0] ?? '');
     setProductId('');
     setProductName('');
     setTotalProduct('1');
@@ -368,12 +530,12 @@ export default function PaymentPage() {
     setFormOpen(true);
   };
 
-  const openQuickResiModal = (rec: PaymentRecord) => {
-    setQuickResiRecord(rec);
+  const openQuickResiModal = (group: PaymentDateGroup) => {
+    setQuickResiGroup(group);
     setQuickResiFile(null);
-    setQuickSenderName(rec.senderName || '');
-    setQuickTransferDate(rec.transferDate || '');
-    setQuickResiNote(rec.catatan || '');
+    setQuickSenderName(group.senderName || '');
+    setQuickTransferDate(group.transferDate || '');
+    setQuickResiNote(group.catatan || '');
   };
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -455,7 +617,7 @@ export default function PaymentPage() {
 
   const handleQuickResiSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!quickResiRecord) return;
+    if (!quickResiGroup) return;
 
     if (!quickSenderName.trim()) {
       showToast('Nama Pengirim wajib diisi sebelum upload.', 'warning');
@@ -470,8 +632,10 @@ export default function PaymentPage() {
       return;
     }
 
+    const ids = quickResiGroup.records.map((r) => r.id);
     const formData = new FormData();
-    formData.set('id', quickResiRecord.id);
+    formData.set('id', ids[0]);
+    formData.set('ids', JSON.stringify(ids));
     formData.set('quickResiOnly', 'true');
     formData.set('senderName', quickSenderName.trim());
     formData.set('transferDate', quickTransferDate.trim());
@@ -480,11 +644,14 @@ export default function PaymentPage() {
 
     try {
       const res = await saveMutation.mutateAsync(formData);
+      const count = res.updatedCount ?? ids.length;
       showToast(
-        `Resi berhasil diunggah (${res.record.resiFilename || 'tersimpan'}). Status otomatis Sudah Upload!`,
+        count > 1
+          ? `Resi berhasil diunggah & diterapkan ke ${count} produk pada ${quickResiGroup.date}!`
+          : `Resi berhasil diunggah (${res.record.resiFilename || 'tersimpan'}). Status otomatis Sudah Upload!`,
         'success'
       );
-      setQuickResiRecord(null);
+      setQuickResiGroup(null);
       setQuickResiFile(null);
       setQuickSenderName('');
       setQuickTransferDate('');
@@ -496,9 +663,12 @@ export default function PaymentPage() {
     }
   };
 
-  const handleOpenPreview = async (rec: PaymentRecord) => {
+  const handleOpenPreview = async (
+    rec: PaymentRecord,
+    group?: PaymentDateGroup
+  ) => {
     if (!rec.resiKey) return;
-    setPreviewRecord(rec);
+    setPreviewTarget({ record: rec, group });
     setPreviewData(null);
     setPreviewLoading(true);
     try {
@@ -514,7 +684,7 @@ export default function PaymentPage() {
         err instanceof Error ? err.message : 'Gagal memuat resi.',
         'error'
       );
-      setPreviewRecord(null);
+      setPreviewTarget(null);
     } finally {
       setPreviewLoading(false);
     }
@@ -580,7 +750,7 @@ export default function PaymentPage() {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => exportPaymentsToExcel(records)}
+            onClick={() => exportPaymentsToExcel(filteredRecordsForExport)}
             className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-2.5 py-1.5 font-semibold text-[var(--text-primary)] hover:border-[var(--brand-primary)] md:px-3"
           >
             <Download className="h-3.5 w-3.5" />
@@ -611,7 +781,7 @@ export default function PaymentPage() {
             {formatRupiah(stats.totalNominal)}
           </p>
           <p className="mt-0.5 text-[10px] text-[var(--text-muted)] md:mt-1 md:text-[11px]">
-            Dari {records.length} baris payment
+            Dari {groupedPayments.length} tagihan ({stats.totalItemRows} produk)
           </p>
         </div>
 
@@ -646,13 +816,13 @@ export default function PaymentPage() {
             <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 md:h-4 md:w-4" />
           </div>
           <p className="mt-1.5 text-base font-bold text-emerald-600 dark:text-emerald-400 md:mt-2 md:text-xl">
-            {stats.sudahUploadCount} / {records.length}
+            {stats.sudahUploadCount} / {groupedPayments.length}
           </p>
           <p className="mt-0.5 text-[10px] text-[var(--text-muted)] md:mt-1 md:text-[11px]">
-            {records.length > 0
+            {groupedPayments.length > 0
               ? `${Math.round(
-                  (stats.sudahUploadCount / records.length) * 100
-                )}% resi terlampir`
+                  (stats.sudahUploadCount / groupedPayments.length) * 100
+                )}% tagihan terlampir`
               : 'Belum ada data'}
           </p>
         </button>
@@ -860,7 +1030,7 @@ export default function PaymentPage() {
               {isAdmin && (
                 <button
                   type="button"
-                  onClick={openCreateModal}
+                  onClick={() => openCreateModal()}
                   className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--brand-primary)] py-2 text-xs font-semibold text-white shadow-xs"
                 >
                   <Plus className="h-4 w-4" />
@@ -984,7 +1154,7 @@ export default function PaymentPage() {
         {isAdmin && (
           <button
             type="button"
-            onClick={openCreateModal}
+            onClick={() => openCreateModal()}
             className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-[var(--brand-primary-dark)]"
           >
             <Plus className="h-4 w-4" />
@@ -994,12 +1164,12 @@ export default function PaymentPage() {
       </section>
 
       {/* ============================================================
-          MOBILE CARD LIST (khusus < md — nyaman dicek & upload di HP)
+          MOBILE CARD LIST (per Canvasser + Tanggal — klik untuk detail produk)
          ============================================================ */}
       <section className="space-y-3 md:hidden">
         <div className="flex items-center justify-between px-1">
           <h3 className="text-sm font-bold text-[var(--text-primary)]">
-            Daftar Payment ({records.length})
+            Tagihan Per Tanggal ({groupedPayments.length})
           </h3>
           {filterSpv !== 'All' && (
             <span className="max-w-[55%] truncate rounded-full bg-[var(--brand-primary)]/10 px-2.5 py-0.5 text-[11px] font-semibold text-[var(--brand-primary)]">
@@ -1012,7 +1182,7 @@ export default function PaymentPage() {
           <div className="surface-card py-10 text-center text-xs text-[var(--text-muted)]">
             Memuat data payment...
           </div>
-        ) : records.length === 0 ? (
+        ) : groupedPayments.length === 0 ? (
           <div className="surface-card px-5 py-10 text-center text-xs text-[var(--text-muted)]">
             {isAdmin ? (
               <>
@@ -1030,25 +1200,27 @@ export default function PaymentPage() {
             )}
           </div>
         ) : (
-          records.map((rec, idx) => {
-            const meta = STATUS_META[rec.status] ?? STATUS_META.belum_upload;
+          paymentPagination.paginatedItems.map((group, idx) => {
+            const meta =
+              STATUS_META[group.status] ?? STATUS_META.belum_upload;
             const StatusIcon = meta.icon;
-            const isPdf = rec.resiMimeType === 'application/pdf';
+            const resiRec = group.primaryResiRecord;
+            const isPdf = resiRec?.resiMimeType === 'application/pdf';
 
             return (
               <article
-                key={rec.id}
+                key={group.groupKey}
                 className="surface-card overflow-hidden p-3.5 transition"
               >
                 {/* Top Meta: Nomor, Tanggal, Status */}
                 <div className="flex items-center justify-between gap-2 border-b border-[var(--border-color)] pb-2.5">
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                     <span className="rounded-md bg-[var(--bg-page)] px-2 py-0.5 font-mono font-bold text-[var(--text-secondary)]">
-                      #{rec.rowNo ?? idx + 1}
+                      #{paymentPagination.startIndex + idx + 1}
                     </span>
-                    <span className="inline-flex items-center gap-1 font-mono text-[var(--text-muted)]">
-                      <Calendar className="h-3 w-3" />
-                      {rec.date}
+                    <span className="inline-flex items-center gap-1 font-mono font-semibold text-[var(--text-primary)]">
+                      <Calendar className="h-3 w-3 text-[var(--brand-primary)]" />
+                      {group.date}
                     </span>
                   </div>
                   <span
@@ -1058,20 +1230,33 @@ export default function PaymentPage() {
                     )}
                   >
                     <StatusIcon className="h-3 w-3" />
-                    {meta.label}
+                    {group.isPartialUpload
+                      ? `Sebagian (${group.uploadedRecordCount}/${group.productCount})`
+                      : meta.label}
                   </span>
                 </div>
 
-                {/* Canvasser & SPV */}
-                <div className="mt-2.5">
+                {/* Clickable Summary Area: Canvasser, Total Payment & Rincian Produk */}
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setDetailGroupKey(group.groupKey)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setDetailGroupKey(group.groupKey);
+                    }
+                  }}
+                  className="mt-2.5 cursor-pointer text-left active:opacity-80"
+                >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <h4 className="text-sm font-bold leading-snug text-[var(--text-primary)]">
-                        {rec.canvasserName}
+                        {group.canvasserName}
                       </h4>
-                      {rec.canvasserId && (
+                      {group.canvasserId && (
                         <p className="font-mono text-[11px] font-medium text-[var(--brand-primary)]">
-                          {rec.canvasserId}
+                          {group.canvasserId}
                         </p>
                       )}
                     </div>
@@ -1080,52 +1265,59 @@ export default function PaymentPage() {
                         Total Payment
                       </p>
                       <p className="text-sm font-extrabold text-[var(--text-primary)]">
-                        {formatRupiah(rec.nominal)}
+                        {formatRupiah(group.totalNominal)}
                       </p>
                     </div>
                   </div>
 
-                  {rec.spv && (
+                  {group.spv && (
                     <div className="mt-1.5 inline-flex max-w-full items-center gap-1 rounded-lg bg-[var(--bg-page)] px-2 py-1 text-[11px] text-[var(--text-secondary)]">
                       <UserCheck className="h-3 w-3 shrink-0 text-[var(--brand-primary)]" />
-                      <span className="truncate">SPV: {rec.spv}</span>
+                      <span className="truncate">SPV: {group.spv}</span>
                     </div>
                   )}
-                </div>
 
-                {/* Product Detail Box */}
-                <div className="mt-2.5 flex items-center justify-between gap-3 rounded-xl bg-[var(--bg-page)] px-3 py-2">
-                  <div className="min-w-0">
-                    <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                      {rec.productName || '-'}
-                    </p>
-                    {rec.productId && (
-                      <p className="font-mono text-[10px] text-[var(--text-muted)]">
-                        Product ID: {rec.productId}
-                      </p>
-                    )}
-                  </div>
-                  <div className="shrink-0 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-center border border-[var(--border-color)]">
-                    <p className="text-xs font-bold text-[var(--text-primary)]">
-                      {formatNumber(rec.totalProduct)}
-                    </p>
-                    <p className="text-[9px] uppercase text-[var(--text-muted)]">
-                      Qty
-                    </p>
+                  {/* Clickable Product Summary Box */}
+                  <div className="mt-2.5 flex items-center justify-between gap-3 rounded-xl border border-[var(--border-color)]/80 bg-[var(--bg-page)] px-3 py-2 transition hover:border-[var(--brand-primary)]/50">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--brand-primary)]/10 text-[var(--brand-primary)]">
+                        <Layers className="h-4 w-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                          {group.productCount === 1
+                            ? group.records[0].productName || '1 Produk'
+                            : `${group.productCount} Produk di tanggal ini`}
+                        </p>
+                        <p className="text-[11px] text-[var(--text-muted)]">
+                          Total Qty:{' '}
+                          <strong className="text-[var(--text-primary)]">
+                            {formatNumber(group.totalProductQty)} pcs
+                          </strong>
+                        </p>
+                      </div>
+                    </div>
+                    <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-semibold text-[var(--brand-primary)]">
+                      Detail
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </span>
                   </div>
                 </div>
 
                 {/* Info Pengirim & Tanggal Transfer (tampil jika sudah di-upload) */}
-                {(rec.senderName || rec.transferDate) && (
+                {(group.senderName || group.transferDate) && (
                   <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-emerald-200/70 bg-emerald-50/50 px-3 py-1.5 text-[11px] text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-300">
-                    {rec.senderName && (
+                    {group.senderName && (
                       <span>
-                        Pengirim: <strong>{rec.senderName}</strong>
+                        Pengirim: <strong>{group.senderName}</strong>
                       </span>
                     )}
-                    {rec.transferDate && (
+                    {group.transferDate && (
                       <span>
-                        Tgl TF: <strong className="font-mono">{rec.transferDate}</strong>
+                        Tgl TF:{' '}
+                        <strong className="font-mono">
+                          {group.transferDate}
+                        </strong>
                       </span>
                     )}
                   </div>
@@ -1133,11 +1325,11 @@ export default function PaymentPage() {
 
                 {/* Touch-Friendly Action Row */}
                 <div className="mt-3 flex items-center gap-2">
-                  {rec.resiKey ? (
+                  {resiRec ? (
                     <>
                       <button
                         type="button"
-                        onClick={() => handleOpenPreview(rec)}
+                        onClick={() => handleOpenPreview(resiRec, group)}
                         className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/80 py-2.5 text-xs font-semibold text-emerald-700 active:scale-[0.99] dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
                       >
                         {isPdf ? (
@@ -1149,72 +1341,69 @@ export default function PaymentPage() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => openQuickResiModal(rec)}
+                        onClick={() => openQuickResiModal(group)}
                         className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] py-2.5 text-xs font-semibold text-[var(--text-primary)] active:scale-[0.99]"
                       >
                         <UploadCloud className="h-4 w-4 text-[var(--brand-primary)]" />
-                        <span>Ganti Resi</span>
+                        <span>
+                          {group.isPartialUpload ? 'Lengkapi Resi' : 'Ganti Resi'}
+                        </span>
                       </button>
                     </>
                   ) : (
                     <button
                       type="button"
-                      onClick={() => openQuickResiModal(rec)}
+                      onClick={() => openQuickResiModal(group)}
                       className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-[var(--brand-primary)] py-2.5 text-xs font-semibold text-white shadow-xs active:scale-[0.99] hover:bg-[var(--brand-primary-dark)]"
                     >
                       <UploadCloud className="h-4 w-4" />
                       <span>Upload Bukti Resi</span>
                     </button>
                   )}
-
-                  {isAdmin && (
-                    <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => openEditModal(rec)}
-                        className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] p-2.5 text-[var(--text-secondary)]"
-                        title="Edit Payment (Admin)"
-                      >
-                        <Pencil className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={deleteMutation.isPending}
-                        onClick={() => handleDelete(rec)}
-                        className="rounded-xl border border-rose-200 bg-rose-50/60 p-2.5 text-rose-600 dark:border-rose-900 dark:bg-rose-950/40"
-                        title="Hapus Payment (Admin)"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                    </div>
-                  )}
                 </div>
               </article>
             );
           })
         )}
+
+        <PaginationBar
+          currentPage={paymentPagination.currentPage}
+          totalPages={paymentPagination.totalPages}
+          totalItems={paymentPagination.totalItems}
+          pageSize={paymentPagination.pageSize}
+          onPageChange={paymentPagination.setPage}
+          onPageSizeChange={paymentPagination.setPageSize}
+          onRefresh={() => void refetchPayments()}
+          isRefreshing={isFetching}
+          className="surface-card rounded-2xl border-t-0"
+        />
       </section>
 
       {/* ============================================================
-          DESKTOP PAYMENTS TABLE (dipertahankan penuh >= md)
+          DESKTOP PAYMENTS TABLE (Per Canvasser + Tanggal, klik baris untuk detail produk)
          ============================================================ */}
       <section className="surface-card hidden overflow-hidden md:block">
-        <div className="border-b border-[var(--border-color)] px-5 py-4">
-          <h3 className="text-base font-semibold text-[var(--text-primary)]">
-            Daftar Payment &amp; Resi ({records.length})
-          </h3>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-color)] px-5 py-4">
+          <div>
+            <h3 className="text-base font-semibold text-[var(--text-primary)]">
+              Daftar Tagihan Per Tanggal ({groupedPayments.length})
+            </h3>
+            <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+              Klik salah satu baris untuk melihat rincian produk &amp; qty pada tanggal tersebut
+            </p>
+          </div>
         </div>
 
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-[var(--border-color)] bg-[var(--bg-page)]/60 text-[11px] uppercase text-[var(--text-secondary)]">
-                <th className="px-4 py-3">Nomor</th>
-                <th className="px-3 py-3">Last Update</th>
+                <th className="px-4 py-3">No</th>
+                <th className="px-3 py-3">Tanggal</th>
                 <th className="px-3 py-3">SPV</th>
                 <th className="px-3 py-3">Canvasser ID / Name</th>
-                <th className="px-3 py-3">Product ID / Name</th>
-                <th className="px-3 py-3 text-right">Total Product</th>
+                <th className="px-3 py-3">Rincian Produk</th>
+                <th className="px-3 py-3 text-right">Total Qty</th>
                 <th className="px-3 py-3 text-right">Total Payment</th>
                 <th className="px-3 py-3">Bukti Resi</th>
                 <th className="px-3 py-3">Status</th>
@@ -1231,7 +1420,7 @@ export default function PaymentPage() {
                     Memuat data payment...
                   </td>
                 </tr>
-              ) : records.length === 0 ? (
+              ) : groupedPayments.length === 0 ? (
                 <tr>
                   <td
                     colSpan={10}
@@ -1254,58 +1443,69 @@ export default function PaymentPage() {
                   </td>
                 </tr>
               ) : (
-                records.map((rec, idx) => {
+                paymentPagination.paginatedItems.map((group, idx) => {
                   const meta =
-                    STATUS_META[rec.status] ?? STATUS_META.belum_upload;
+                    STATUS_META[group.status] ?? STATUS_META.belum_upload;
                   const StatusIcon = meta.icon;
-                  const isPdf = rec.resiMimeType === 'application/pdf';
+                  const resiRec = group.primaryResiRecord;
+                  const isPdf = resiRec?.resiMimeType === 'application/pdf';
 
                   return (
                     <tr
-                      key={rec.id}
-                      className="transition hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                      key={group.groupKey}
+                      onClick={() => setDetailGroupKey(group.groupKey)}
+                      className="cursor-pointer transition hover:bg-slate-50/90 dark:hover:bg-slate-800/40"
                     >
                       <td className="px-4 py-3 font-medium text-[var(--text-muted)]">
-                        {rec.rowNo ?? idx + 1}
+                        {paymentPagination.startIndex + idx + 1}
                       </td>
-                      <td className="px-3 py-3 font-mono text-[11px] text-[var(--text-secondary)]">
-                        {rec.date}
+                      <td className="px-3 py-3 font-mono text-[11px] font-semibold text-[var(--text-primary)]">
+                        {group.date}
                       </td>
                       <td className="px-3 py-3 font-medium text-[var(--text-secondary)]">
-                        {rec.spv || '-'}
+                        {group.spv || '-'}
                       </td>
                       <td className="px-3 py-3">
                         <p className="font-semibold text-[var(--text-primary)]">
-                          {rec.canvasserName}
+                          {group.canvasserName}
                         </p>
-                        {rec.canvasserId && (
+                        {group.canvasserId && (
                           <p className="font-mono text-[10px] text-[var(--brand-primary)]">
-                            {rec.canvasserId}
+                            {group.canvasserId}
                           </p>
                         )}
                       </td>
                       <td className="px-3 py-3">
-                        <p className="font-medium text-[var(--text-primary)]">
-                          {rec.productName || '-'}
-                        </p>
-                        {rec.productId && (
-                          <p className="font-mono text-[10px] text-[var(--text-muted)]">
-                            ID: {rec.productId}
-                          </p>
-                        )}
+                        <div className="flex items-center gap-2">
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--brand-primary)]/10 px-2 py-0.5 text-[11px] font-semibold text-[var(--brand-primary)]">
+                            <Layers className="h-3 w-3" />
+                            {group.productCount} Produk
+                          </span>
+                          <span className="max-w-[180px] truncate text-[11px] text-[var(--text-muted)]">
+                            {group.productCount === 1
+                              ? group.records[0].productName || '-'
+                              : 'Klik untuk lihat rincian'}
+                          </span>
+                        </div>
                       </td>
                       <td className="px-3 py-3 text-right font-semibold text-[var(--text-primary)]">
-                        {formatNumber(rec.totalProduct)}
+                        {formatNumber(group.totalProductQty)}{' '}
+                        <span className="text-[10px] font-normal text-[var(--text-muted)]">
+                          pcs
+                        </span>
                       </td>
                       <td className="px-3 py-3 text-right font-bold text-[var(--text-primary)]">
-                        {formatRupiah(rec.nominal)}
+                        {formatRupiah(group.totalNominal)}
                       </td>
-                      <td className="px-3 py-3">
-                        {rec.resiKey ? (
+                      <td
+                        className="px-3 py-3"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {resiRec ? (
                           <div className="space-y-1">
                             <button
                               type="button"
-                              onClick={() => handleOpenPreview(rec)}
+                              onClick={() => handleOpenPreview(resiRec, group)}
                               className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/60 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition hover:border-emerald-400 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
                             >
                               {isPdf ? (
@@ -1316,10 +1516,12 @@ export default function PaymentPage() {
                               <span>Lihat Resi</span>
                               <Eye className="h-3 w-3 opacity-70" />
                             </button>
-                            {(rec.senderName || rec.transferDate) && (
+                            {(group.senderName || group.transferDate) && (
                               <p className="max-w-[180px] truncate text-[10px] text-[var(--text-muted)]">
-                                {rec.senderName || '-'}
-                                {rec.transferDate ? ` • ${rec.transferDate}` : ''}
+                                {group.senderName || '-'}
+                                {group.transferDate
+                                  ? ` • ${group.transferDate}`
+                                  : ''}
                               </p>
                             )}
                           </div>
@@ -1337,51 +1539,48 @@ export default function PaymentPage() {
                           )}
                         >
                           <StatusIcon className="h-3 w-3" />
-                          {meta.label}
+                          {group.isPartialUpload
+                            ? `Sebagian (${group.uploadedRecordCount}/${group.productCount})`
+                            : meta.label}
                         </span>
                       </td>
-                      <td className="px-4 py-3">
-                        <div className="flex items-center justify-end gap-1">
+                      <td
+                        className="px-4 py-3"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="flex items-center justify-end gap-1.5">
                           <button
                             type="button"
-                            onClick={() => openQuickResiModal(rec)}
+                            onClick={() => setDetailGroupKey(group.groupKey)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-color)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-secondary)] transition hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)]"
+                            title="Lihat Detail Produk & Qty"
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            <span>Detail</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => openQuickResiModal(group)}
                             className={cn(
                               'inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition',
-                              rec.resiKey
+                              group.status === 'sudah_upload'
                                 ? 'border border-[var(--border-color)] text-[var(--text-secondary)] hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)]'
                                 : 'bg-[var(--brand-primary)] text-white hover:bg-[var(--brand-primary-dark)]'
                             )}
                             title={
-                              rec.resiKey
+                              group.status === 'sudah_upload'
                                 ? 'Upload Ulang Bukti Resi'
-                                : 'Upload Bukti Resi'
+                                : 'Upload 1 Bukti Resi untuk Tanggal Ini'
                             }
                           >
                             <UploadCloud className="h-3.5 w-3.5" />
-                            <span>{rec.resiKey ? 'Ganti Resi' : 'Upload'}</span>
+                            <span>
+                              {group.status === 'sudah_upload'
+                                ? 'Ganti Resi'
+                                : 'Upload'}
+                            </span>
                           </button>
-
-                          {isAdmin && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => openEditModal(rec)}
-                                className="rounded-lg p-1.5 text-[var(--text-secondary)] transition hover:bg-slate-100 hover:text-[var(--brand-primary)] dark:hover:bg-slate-800"
-                                title="Edit Payment (Admin)"
-                              >
-                                <Pencil className="h-4 w-4" />
-                              </button>
-                              <button
-                                type="button"
-                                disabled={deleteMutation.isPending}
-                                onClick={() => handleDelete(rec)}
-                                className="rounded-lg p-1.5 text-[var(--text-secondary)] transition hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950"
-                                title="Hapus Payment (Admin)"
-                              >
-                                <Trash2 className="h-4 w-4" />
-                              </button>
-                            </>
-                          )}
                         </div>
                       </td>
                     </tr>
@@ -1391,23 +1590,362 @@ export default function PaymentPage() {
             </tbody>
           </table>
         </div>
+
+        <PaginationBar
+          currentPage={paymentPagination.currentPage}
+          totalPages={paymentPagination.totalPages}
+          totalItems={paymentPagination.totalItems}
+          pageSize={paymentPagination.pageSize}
+          onPageChange={paymentPagination.setPage}
+          onPageSizeChange={paymentPagination.setPageSize}
+          onRefresh={() => void refetchPayments()}
+          isRefreshing={isFetching}
+        />
       </section>
 
-      {/* Modal Quick Upload Resi (1-klik dari tabel) */}
+      {/* Modal Detail Produk & Qty per Tanggal */}
       <Modal
-        open={Boolean(quickResiRecord)}
+        open={
+          Boolean(detailGroup) &&
+          !quickResiGroup &&
+          !previewTarget &&
+          !formOpen
+        }
+        onClose={() => setDetailGroupKey(null)}
+        title={
+          detailGroup ? (
+            <span className="flex items-center gap-2">
+              <Layers className="h-5 w-5 text-[var(--brand-primary)]" />
+              <span>Detail Payment — {detailGroup.canvasserName}</span>
+            </span>
+          ) : (
+            ''
+          )
+        }
+        subtitle={
+          detailGroup
+            ? `Tanggal ${detailGroup.date}${
+                detailGroup.spv ? ` • SPV: ${detailGroup.spv}` : ''
+              }${
+                detailGroup.canvasserId ? ` • ${detailGroup.canvasserId}` : ''
+              }`
+            : ''
+        }
+        size="lg"
+        footer={
+          detailGroup && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {isAdmin ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    openCreateModal({
+                      date: detailGroup.date,
+                      spv: detailGroup.spv,
+                      canvasserId: detailGroup.canvasserId,
+                      canvasserName: detailGroup.canvasserName,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--brand-primary)]/40 bg-[var(--brand-primary)]/5 px-3.5 py-2 text-xs font-semibold text-[var(--brand-primary)] transition hover:bg-[var(--brand-primary)] hover:text-white"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Tambah Produk di Tgl Ini</span>
+                </button>
+              ) : (
+                <div />
+              )}
+
+              <button
+                type="button"
+                onClick={() => setDetailGroupKey(null)}
+                className="rounded-xl border border-[var(--border-color)] px-4 py-2 text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                Tutup
+              </button>
+            </div>
+          )
+        }
+      >
+        {detailGroup && (
+          <div className="space-y-4">
+            {/* Ringkasan KPI Harian */}
+            <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
+              <div className="rounded-2xl border border-[var(--border-color)] bg-[var(--bg-page)] p-3">
+                <p className="text-[10px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
+                  Jumlah Produk
+                </p>
+                <p className="mt-1 text-base font-bold text-[var(--text-primary)] sm:text-lg">
+                  {detailGroup.productCount}{' '}
+                  <span className="text-xs font-normal text-[var(--text-muted)]">
+                    item
+                  </span>
+                </p>
+              </div>
+              <div className="rounded-2xl border border-[var(--border-color)] bg-[var(--bg-page)] p-3">
+                <p className="text-[10px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
+                  Total Qty Produk
+                </p>
+                <p className="mt-1 text-base font-bold text-blue-600 dark:text-blue-400 sm:text-lg">
+                  {formatNumber(detailGroup.totalProductQty)}{' '}
+                  <span className="text-xs font-normal text-[var(--text-muted)]">
+                    pcs
+                  </span>
+                </p>
+              </div>
+              <div className="rounded-2xl border border-[var(--border-color)] bg-[var(--bg-page)] p-3">
+                <p className="text-[10px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
+                  Total Payment
+                </p>
+                <p className="mt-1 truncate text-base font-extrabold text-[var(--text-primary)] sm:text-lg">
+                  {formatRupiah(detailGroup.totalNominal)}
+                </p>
+              </div>
+            </div>
+
+            {/* Panel Status Bukti Resi Gabungan */}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-color)] bg-[var(--bg-page)] p-3.5">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">
+                    Status Bukti Resi:
+                  </span>
+                  <span
+                    className={cn(
+                      'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-semibold',
+                      (
+                        STATUS_META[detailGroup.status] ??
+                        STATUS_META.belum_upload
+                      ).badgeCls
+                    )}
+                  >
+                    {detailGroup.isPartialUpload
+                      ? `Sebagian (${detailGroup.uploadedRecordCount}/${detailGroup.productCount} produk)`
+                      : (
+                          STATUS_META[detailGroup.status] ??
+                          STATUS_META.belum_upload
+                        ).label}
+                  </span>
+                </div>
+                {(detailGroup.senderName || detailGroup.transferDate) && (
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    Pengirim:{' '}
+                    <strong className="text-[var(--text-primary)]">
+                      {detailGroup.senderName || '-'}
+                    </strong>
+                    {detailGroup.transferDate && (
+                      <>
+                        {' '}
+                        • Tgl Transfer:{' '}
+                        <strong className="font-mono text-[var(--text-primary)]">
+                          {detailGroup.transferDate}
+                        </strong>
+                      </>
+                    )}
+                  </p>
+                )}
+                {detailGroup.catatan && (
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Catatan: {detailGroup.catatan}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {detailGroup.primaryResiRecord && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleOpenPreview(
+                        detailGroup.primaryResiRecord!,
+                        detailGroup
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs font-semibold text-emerald-700 transition hover:border-emerald-400 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    <span>Lihat Resi</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => openQuickResiModal(detailGroup)}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition',
+                    detailGroup.status === 'sudah_upload'
+                      ? 'border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--brand-primary)]'
+                      : 'bg-[var(--brand-primary)] text-white hover:bg-[var(--brand-primary-dark)]'
+                  )}
+                >
+                  <UploadCloud className="h-3.5 w-3.5" />
+                  <span>
+                    {detailGroup.status === 'sudah_upload'
+                      ? 'Ganti Resi Tanggal Ini'
+                      : 'Upload Resi Tanggal Ini'}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {/* Rincian Produk di Tanggal Tersebut */}
+            <div>
+              <h4 className="mb-2 text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
+                Rincian Produk &amp; Qty ({detailGroup.date})
+              </h4>
+
+              {/* Mobile list (< sm) */}
+              <div className="space-y-2 sm:hidden">
+                {detailGroup.records.map((item, idx) => (
+                  <div
+                    key={item.id}
+                    className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] p-3"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-[var(--text-primary)]">
+                          {idx + 1}. {item.productName || '-'}
+                        </p>
+                        {item.productId && (
+                          <p className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                            ID: {item.productId}
+                          </p>
+                        )}
+                      </div>
+                      <div className="shrink-0 text-right">
+                        <p className="text-xs font-bold text-[var(--text-primary)]">
+                          {formatRupiah(item.nominal)}
+                        </p>
+                        <p className="text-[11px] font-semibold text-blue-600 dark:text-blue-400">
+                          {formatNumber(item.totalProduct)} pcs
+                        </p>
+                      </div>
+                    </div>
+
+                    {isAdmin && (
+                      <div className="mt-2 flex items-center justify-end gap-1.5 border-t border-[var(--border-color)] pt-2">
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(item)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)]"
+                        >
+                          <Pencil className="h-3 w-3" />
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deleteMutation.isPending}
+                          onClick={() => handleDelete(item)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50/70 px-2.5 py-1 text-[11px] font-medium text-rose-600 dark:border-rose-900 dark:bg-rose-950/40"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          Hapus
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {/* Desktop table (>= sm) */}
+              <div className="hidden overflow-hidden rounded-2xl border border-[var(--border-color)] sm:block">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-[var(--border-color)] bg-[var(--bg-page)] text-[11px] uppercase text-[var(--text-secondary)]">
+                      <th className="px-3.5 py-2.5">No</th>
+                      <th className="px-3 py-2.5">Nama Produk / Product ID</th>
+                      <th className="px-3 py-2.5 text-right">Qty Produk</th>
+                      <th className="px-3 py-2.5 text-right">Subtotal</th>
+                      {isAdmin && (
+                        <th className="px-3.5 py-2.5 text-right">Admin</th>
+                      )}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-color)]">
+                    {detailGroup.records.map((item, idx) => (
+                      <tr
+                        key={item.id}
+                        className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                      >
+                        <td className="px-3.5 py-2.5 font-mono text-[11px] text-[var(--text-muted)]">
+                          {item.rowNo ?? idx + 1}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <p className="font-semibold text-[var(--text-primary)]">
+                            {item.productName || '-'}
+                          </p>
+                          {item.productId && (
+                            <p className="font-mono text-[10px] text-[var(--text-muted)]">
+                              ID: {item.productId}
+                            </p>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-semibold text-blue-600 dark:text-blue-400">
+                          {formatNumber(item.totalProduct)} pcs
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-bold text-[var(--text-primary)]">
+                          {formatRupiah(item.nominal)}
+                        </td>
+                        {isAdmin && (
+                          <td className="px-3.5 py-2.5">
+                            <div className="flex items-center justify-end gap-1">
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(item)}
+                                className="rounded-lg p-1.5 text-[var(--text-secondary)] transition hover:bg-slate-100 hover:text-[var(--brand-primary)] dark:hover:bg-slate-800"
+                                title="Edit Item Produk (Admin)"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={deleteMutation.isPending}
+                                onClick={() => handleDelete(item)}
+                                className="rounded-lg p-1.5 text-[var(--text-secondary)] transition hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950"
+                                title="Hapus Item Produk (Admin)"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="border-t-2 border-[var(--border-color)] bg-[var(--bg-page)] font-bold text-[var(--text-primary)]">
+                      <td colSpan={2} className="px-3.5 py-2.5 text-xs">
+                        Total ({detailGroup.productCount} Produk)
+                      </td>
+                      <td className="px-3 py-2.5 text-right text-blue-600 dark:text-blue-400">
+                        {formatNumber(detailGroup.totalProductQty)} pcs
+                      </td>
+                      <td className="px-3 py-2.5 text-right">
+                        {formatRupiah(detailGroup.totalNominal)}
+                      </td>
+                      {isAdmin && <td />}
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Modal Quick Upload Resi (1 resi untuk seluruh produk di tanggal tsb) */}
+      <Modal
+        open={Boolean(quickResiGroup)}
         onClose={() => {
-          setQuickResiRecord(null);
+          setQuickResiGroup(null);
           setQuickResiFile(null);
         }}
         title="Upload Bukti Resi Payment"
         subtitle={
-          quickResiRecord
-            ? `${quickResiRecord.canvasserName} (${
-                quickResiRecord.canvasserId || quickResiRecord.kode
-              }) • ${quickResiRecord.productName || 'Payment'} • ${formatRupiah(
-                quickResiRecord.nominal
-              )}`
+          quickResiGroup
+            ? `${quickResiGroup.canvasserName} • Tgl ${quickResiGroup.date} • ${
+                quickResiGroup.productCount
+              } Produk (${formatNumber(
+                quickResiGroup.totalProductQty
+              )} pcs) • ${formatRupiah(quickResiGroup.totalNominal)}`
             : ''
         }
         size="md"
@@ -1416,7 +1954,7 @@ export default function PaymentPage() {
             <button
               type="button"
               onClick={() => {
-                setQuickResiRecord(null);
+                setQuickResiGroup(null);
                 setQuickResiFile(null);
               }}
               className="rounded-xl border border-[var(--border-color)] px-4 py-2 text-xs font-semibold text-[var(--text-secondary)]"
@@ -1449,6 +1987,17 @@ export default function PaymentPage() {
           onSubmit={handleQuickResiSubmit}
           className="space-y-4"
         >
+          {quickResiGroup && quickResiGroup.productCount > 1 && (
+            <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/70 px-3 py-2 text-[11px] text-indigo-800 dark:border-indigo-900/60 dark:bg-indigo-950/40 dark:text-indigo-200">
+              1 bukti resi ini akan otomatis diterapkan ke semua{' '}
+              <strong>{quickResiGroup.productCount} produk</strong> milik{' '}
+              <strong>{quickResiGroup.canvasserName}</strong> pada tanggal{' '}
+              <strong className="font-mono">{quickResiGroup.date}</strong>{' '}
+              (Total{' '}
+              <strong>{formatRupiah(quickResiGroup.totalNominal)}</strong>).
+            </div>
+          )}
+
           {/* Wajib diisi: Nama Pengirim & Tanggal Transfer */}
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
@@ -1487,7 +2036,7 @@ export default function PaymentPage() {
             </p>
           )}
 
-          {quickResiRecord &&
+          {quickResiGroup &&
             quickSenderName.trim() &&
             quickTransferDate.trim() && (
               <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-2 text-[11px] text-[var(--text-secondary)]">
@@ -1496,12 +2045,15 @@ export default function PaymentPage() {
                 </span>
                 <code className="mt-0.5 block break-all font-mono text-[11px] font-semibold text-[var(--brand-primary)]">
                   {buildResiFilenamePreview({
-                    spv: quickResiRecord.spv,
-                    canvasserName: quickResiRecord.canvasserName,
-                    paymentDate: quickResiRecord.date,
+                    spv: quickResiGroup.spv,
+                    canvasserName: quickResiGroup.canvasserName,
+                    paymentDate: quickResiGroup.date,
                     senderName: quickSenderName,
                     transferDate: quickTransferDate,
-                    productId: quickResiRecord.productId,
+                    productId:
+                      quickResiGroup.records.length === 1
+                        ? quickResiGroup.records[0].productId
+                        : undefined,
                     file: quickResiFile,
                   })}
                 </code>
@@ -1929,19 +2481,31 @@ export default function PaymentPage() {
 
       {/* Modal Preview File Resi */}
       <Modal
-        open={Boolean(previewRecord)}
+        open={Boolean(previewTarget)}
         onClose={() => {
-          setPreviewRecord(null);
+          setPreviewTarget(null);
           setPreviewData(null);
         }}
-        title={`Bukti Resi — ${previewRecord?.canvasserName ?? ''}`}
+        title={`Bukti Resi — ${
+          previewTarget?.group?.canvasserName ??
+          previewTarget?.record.canvasserName ??
+          ''
+        }`}
         subtitle={
-          previewRecord
-            ? `${previewRecord.canvasserId || previewRecord.kode} • ${
-                previewRecord.productName || 'Payment'
-              } • ${formatRupiah(previewRecord.nominal)} • Payment ${
-                previewRecord.date
-              }`
+          previewTarget
+            ? previewTarget.group
+              ? `${
+                  previewTarget.group.canvasserId || previewTarget.record.kode
+                } • ${previewTarget.group.productCount} Produk (${formatNumber(
+                  previewTarget.group.totalProductQty
+                )} pcs) • ${formatRupiah(
+                  previewTarget.group.totalNominal
+                )} • Payment ${previewTarget.group.date}`
+              : `${
+                  previewTarget.record.canvasserId || previewTarget.record.kode
+                } • ${previewTarget.record.productName || 'Payment'} • ${formatRupiah(
+                  previewTarget.record.nominal
+                )} • Payment ${previewTarget.record.date}`
             : ''
         }
         size="lg"
@@ -1974,19 +2538,20 @@ export default function PaymentPage() {
           )
         }
       >
-        {previewRecord &&
-          (previewRecord.senderName || previewRecord.transferDate) && (
+        {previewTarget &&
+          (previewTarget.record.senderName ||
+            previewTarget.record.transferDate) && (
             <div className="mb-3 flex flex-wrap items-center gap-x-5 gap-y-1 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3.5 py-2 text-xs">
               <span>
                 Nama Pengirim:{' '}
                 <strong className="text-[var(--text-primary)]">
-                  {previewRecord.senderName || '-'}
+                  {previewTarget.record.senderName || '-'}
                 </strong>
               </span>
               <span>
                 Tanggal Transfer:{' '}
                 <strong className="font-mono text-[var(--text-primary)]">
-                  {previewRecord.transferDate || '-'}
+                  {previewTarget.record.transferDate || '-'}
                 </strong>
               </span>
             </div>
