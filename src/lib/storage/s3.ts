@@ -228,10 +228,33 @@ export async function uploadReceiptToStorage(params: {
   };
 }
 
+function inferMimeFromKey(key: string): string {
+  const ext = path.extname(key).toLowerCase();
+  const mimeMap: Record<string, string> = {
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.png': 'image/png',
+    '.webp': 'image/webp',
+    '.pdf': 'application/pdf',
+  };
+  return mimeMap[ext] || 'application/octet-stream';
+}
+
+export function buildSafeDownloadFilename(
+  filename: string | null | undefined,
+  fallback = 'bukti-payment'
+): string {
+  return sanitizeFilename(filename || fallback);
+}
+
 export async function getReceiptPresignedUrl(
   key: string,
   storage: 's3' | 'local' | null | undefined,
-  expiresInSeconds = 600
+  expiresInSeconds = 600,
+  options?: {
+    disposition?: 'inline' | 'attachment';
+    downloadFilename?: string;
+  }
 ): Promise<string | null> {
   if (!key) return null;
 
@@ -240,22 +263,140 @@ export async function getReceiptPresignedUrl(
   }
 
   const publicBase = process.env.S3_PUBLIC_URL?.trim();
-  if (publicBase) {
+  if (publicBase && options?.disposition !== 'attachment') {
     return `${publicBase.replace(/\/$/, '')}/${key}`;
   }
 
   const s3 = getS3Client();
   const bucket = getS3BucketName();
   if (!s3 || !bucket) {
+    if (publicBase) {
+      return `${publicBase.replace(/\/$/, '')}/${key}`;
+    }
     return `/api/payments/resi?key=${encodeURIComponent(key)}&raw=1`;
   }
+
+  const safeDispName = options?.downloadFilename
+    ? sanitizeFilename(options.downloadFilename)
+    : undefined;
+  const responseContentDisposition =
+    options?.disposition && safeDispName
+      ? `${options.disposition}; filename="${safeDispName}"`
+      : options?.disposition;
 
   const command = new GetObjectCommand({
     Bucket: bucket,
     Key: key,
+    ...(responseContentDisposition
+      ? { ResponseContentDisposition: responseContentDisposition }
+      : {}),
   });
 
   return getSignedUrl(s3, command, { expiresIn: expiresInSeconds });
+}
+
+export async function streamReceiptFromStorage(
+  key: string,
+  storage: 's3' | 'local' | null | undefined
+): Promise<{
+  stream: ReadableStream<Uint8Array>;
+  mimeType: string;
+  contentLength?: number;
+} | null> {
+  if (!key) return null;
+
+  const bufferToStream = (buf: Buffer): ReadableStream<Uint8Array> =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(buf));
+        controller.close();
+      },
+    });
+
+  if (storage === 'local') {
+    const localFile = await readLocalReceiptFile(key);
+    if (!localFile) return null;
+    return {
+      stream: bufferToStream(localFile.buffer),
+      mimeType: localFile.mimeType,
+      contentLength: localFile.buffer.byteLength,
+    };
+  }
+
+  const s3 = getS3Client();
+  const bucket = getS3BucketName();
+  if (s3 && bucket) {
+    try {
+      const response = await s3.send(
+        new GetObjectCommand({
+          Bucket: bucket,
+          Key: key,
+        })
+      );
+      if (!response.Body) return null;
+
+      const mimeType = response.ContentType || inferMimeFromKey(key);
+      const contentLength =
+        typeof response.ContentLength === 'number'
+          ? response.ContentLength
+          : undefined;
+
+      if (typeof response.Body.transformToWebStream === 'function') {
+        return {
+          stream: response.Body.transformToWebStream() as ReadableStream<Uint8Array>,
+          mimeType,
+          contentLength,
+        };
+      }
+
+      if (typeof response.Body.transformToByteArray === 'function') {
+        const bytes = await response.Body.transformToByteArray();
+        return {
+          stream: bufferToStream(Buffer.from(bytes)),
+          mimeType,
+          contentLength: bytes.byteLength,
+        };
+      }
+
+      return null;
+    } catch (err) {
+      console.error('[S3 streamReceiptFromStorage error]', err);
+      return null;
+    }
+  }
+
+  const publicBase = process.env.S3_PUBLIC_URL?.trim();
+  if (publicBase) {
+    try {
+      const res = await fetch(`${publicBase.replace(/\/$/, '')}/${key}`, {
+        cache: 'no-store',
+      });
+      if (!res.ok || !res.body) return null;
+      const contentLengthHeader = res.headers.get('content-length');
+      const parsedLength = contentLengthHeader
+        ? Number(contentLengthHeader)
+        : undefined;
+      return {
+        stream: res.body as ReadableStream<Uint8Array>,
+        mimeType: res.headers.get('content-type') || inferMimeFromKey(key),
+        contentLength:
+          parsedLength !== undefined && Number.isFinite(parsedLength)
+            ? parsedLength
+            : undefined,
+      };
+    } catch (err) {
+      console.error('[Public URL streamReceiptFromStorage error]', err);
+      return null;
+    }
+  }
+
+  const localFallback = await readLocalReceiptFile(key);
+  if (!localFallback) return null;
+  return {
+    stream: bufferToStream(localFallback.buffer),
+    mimeType: localFallback.mimeType,
+    contentLength: localFallback.buffer.byteLength,
+  };
 }
 
 export async function deleteReceiptFromStorage(

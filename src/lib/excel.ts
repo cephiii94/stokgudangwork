@@ -195,31 +195,201 @@ export function exportCanvasserToExcel(groups: CanvasserProductGroup[]) {
   );
 }
 
-export function exportPaymentsToExcel(records: PaymentRecord[]) {
-  const rows = records.map((r, idx) => ({
-    No: r.rowNo ?? idx + 1,
-    'Last Update': formatIsoToDmy(r.date),
-    SPV: r.spv || '-',
-    'Canvasser ID': r.canvasserId || '-',
-    'Canvasser Name': r.canvasserName,
-    'Product ID': r.productId || '-',
-    'Product Name': r.productName || '-',
-    'Total Product': r.totalProduct,
-    'Total Payment': r.nominal,
-    'Status Resi': r.status === 'sudah_upload' ? 'Sudah Upload' : 'Belum Upload',
-    'Nama Pengirim': r.senderName || '-',
-    'Tanggal Transfer': r.transferDate ? formatIsoToDmy(r.transferDate) : '-',
-    'File Resi': r.resiFilename || '-',
-    Catatan: r.catatan || '',
-  }));
+export const DEFAULT_APP_ORIGIN = 'https://stokppu.vercel.app';
 
-  const wb = XLSX.utils.book_new();
+export function resolveAppOrigin(overrideOrigin?: string): string {
+  if (overrideOrigin && /^https?:\/\//i.test(overrideOrigin.trim())) {
+    return overrideOrigin.trim().replace(/\/$/, '');
+  }
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return window.location.origin.replace(/\/$/, '');
+  }
+  return DEFAULT_APP_ORIGIN;
+}
+
+export function buildPaymentReceiptOnlineUrl(
+  paymentId: string,
+  origin?: string
+): string {
+  const base = resolveAppOrigin(origin);
+  return `${base}/api/payments/resi/${encodeURIComponent(paymentId)}`;
+}
+
+export interface PaymentExcelExportOptions {
+  /** Base URL aplikasi untuk kolom link online (default: origin browser / https://stokppu.vercel.app) */
+  appOrigin?: string;
+  /** Peta resiKey -> path relatif file bukti di dalam arsip ZIP (jika disediakan, kolom Bukti Lokal ditambahkan) */
+  localReceiptPathByResiKey?: Record<string, string>;
+  /** Set resiKey yang gagal diunduh saat pembuatan arsip ZIP */
+  failedResiKeys?: Set<string>;
+  /** Suffix opsional pada nama file hasil export (misal: "2026-12" atau "SPV_A") */
+  filenameSuffix?: string;
+}
+
+function sanitizeExportSlug(raw: string | undefined): string {
+  if (!raw) return '';
+  return raw
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 48);
+}
+
+function buildPaymentWorksheet(
+  records: PaymentRecord[],
+  options?: PaymentExcelExportOptions
+): XLSX.WorkSheet {
+  const origin = resolveAppOrigin(options?.appOrigin);
+  const localMap = options?.localReceiptPathByResiKey;
+  const failedKeys = options?.failedResiKeys;
+  const includeLocalCol = Boolean(localMap);
+
+  const rows = records.map((r, idx) => {
+    const hasResi = Boolean(r.resiKey);
+    const onlineUrl = hasResi ? buildPaymentReceiptOnlineUrl(r.id, origin) : '-';
+    const localPath = hasResi && r.resiKey ? localMap?.[r.resiKey] : undefined;
+    const isFailedLocal = Boolean(
+      hasResi && r.resiKey && failedKeys?.has(r.resiKey)
+    );
+
+    const baseRow: Record<string, string | number> = {
+      No: r.rowNo ?? idx + 1,
+      'Last Update': formatIsoToDmy(r.date),
+      SPV: r.spv || '-',
+      'Canvasser ID': r.canvasserId || '-',
+      'Canvasser Name': r.canvasserName,
+      'Product ID': r.productId || '-',
+      'Product Name': r.productName || '-',
+      'Total Product': r.totalProduct,
+      'Total Payment': r.nominal,
+      'Status Resi': r.status === 'sudah_upload' ? 'Sudah Upload' : 'Belum Upload',
+      'Nama Pengirim': r.senderName || '-',
+      'Tanggal Transfer': r.transferDate ? formatIsoToDmy(r.transferDate) : '-',
+      'File Resi': r.resiFilename || '-',
+    };
+
+    if (includeLocalCol) {
+      baseRow['Bukti Lokal (Arsip)'] = !hasResi
+        ? '-'
+        : localPath
+        ? `Buka Bukti (${r.resiFilename || 'File'})`
+        : isFailedLocal
+        ? 'Gagal unduh (gunakan Link Online)'
+        : '-';
+      baseRow['Link Online'] = onlineUrl;
+    } else {
+      baseRow['Link Bukti Payment'] = onlineUrl;
+    }
+
+    baseRow['Catatan'] = r.catatan || '';
+    return baseRow;
+  });
+
   const ws = XLSX.utils.json_to_sheet(rows);
-  XLSX.utils.book_append_sheet(wb, ws, 'Payment');
-  XLSX.writeFile(
-    wb,
-    `data-payment-ppu-${new Date().toISOString().slice(0, 10)}.xlsx`
+
+  // Pasang native OOXML hyperlink pada kolom bukti agar langsung bisa diklik di Excel / Google Sheets
+  const headers =
+    rows.length > 0 ? Object.keys(rows[0]) : [];
+  const localColIdx = includeLocalCol
+    ? headers.indexOf('Bukti Lokal (Arsip)')
+    : -1;
+  const onlineColIdx = headers.indexOf(
+    includeLocalCol ? 'Link Online' : 'Link Bukti Payment'
   );
+
+  records.forEach((r, idx) => {
+    const rowIdx = idx + 1; // Baris 0 adalah header
+    if (!r.resiKey) return;
+
+    if (localColIdx >= 0 && localMap?.[r.resiKey]) {
+      const localPath = localMap[r.resiKey];
+      const addr = XLSX.utils.encode_cell({ r: rowIdx, c: localColIdx });
+      if (ws[addr]) {
+        ws[addr].l = {
+          Target: localPath,
+          Tooltip: `Buka bukti lokal: ${localPath} (Extract ZIP terlebih dahulu)`,
+        };
+      }
+    }
+
+    if (onlineColIdx >= 0) {
+      const url = buildPaymentReceiptOnlineUrl(r.id, origin);
+      const addr = XLSX.utils.encode_cell({ r: rowIdx, c: onlineColIdx });
+      if (ws[addr]) {
+        ws[addr].l = {
+          Target: url,
+          Tooltip:
+            'Klik untuk membuka bukti payment di stokppu.vercel.app (memerlukan login)',
+        };
+      }
+    }
+  });
+
+  ws['!cols'] = includeLocalCol
+    ? [
+        { wch: 6 }, // No
+        { wch: 13 }, // Last Update
+        { wch: 22 }, // SPV
+        { wch: 15 }, // Canvasser ID
+        { wch: 24 }, // Canvasser Name
+        { wch: 14 }, // Product ID
+        { wch: 28 }, // Product Name
+        { wch: 14 }, // Total Product
+        { wch: 16 }, // Total Payment
+        { wch: 15 }, // Status Resi
+        { wch: 22 }, // Nama Pengirim
+        { wch: 16 }, // Tanggal Transfer
+        { wch: 36 }, // File Resi
+        { wch: 38 }, // Bukti Lokal (Arsip)
+        { wch: 52 }, // Link Online
+        { wch: 28 }, // Catatan
+      ]
+    : [
+        { wch: 6 }, // No
+        { wch: 13 }, // Last Update
+        { wch: 22 }, // SPV
+        { wch: 15 }, // Canvasser ID
+        { wch: 24 }, // Canvasser Name
+        { wch: 14 }, // Product ID
+        { wch: 28 }, // Product Name
+        { wch: 14 }, // Total Product
+        { wch: 16 }, // Total Payment
+        { wch: 15 }, // Status Resi
+        { wch: 22 }, // Nama Pengirim
+        { wch: 16 }, // Tanggal Transfer
+        { wch: 36 }, // File Resi
+        { wch: 54 }, // Link Bukti Payment
+        { wch: 28 }, // Catatan
+      ];
+
+  return ws;
+}
+
+export function buildPaymentsWorkbookBytes(
+  records: PaymentRecord[],
+  options?: PaymentExcelExportOptions
+): Uint8Array {
+  const wb = XLSX.utils.book_new();
+  const ws = buildPaymentWorksheet(records, options);
+  XLSX.utils.book_append_sheet(wb, ws, 'Payment');
+  const out = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+  return new Uint8Array(out);
+}
+
+export function exportPaymentsToExcel(
+  records: PaymentRecord[],
+  options?: PaymentExcelExportOptions
+) {
+  const wb = XLSX.utils.book_new();
+  const ws = buildPaymentWorksheet(records, options);
+  XLSX.utils.book_append_sheet(wb, ws, 'Payment');
+  const suffix = sanitizeExportSlug(options?.filenameSuffix);
+  const datePart = new Date().toISOString().slice(0, 10);
+  const filename = suffix
+    ? `data-payment-ppu-${suffix}-${datePart}.xlsx`
+    : `data-payment-ppu-${datePart}.xlsx`;
+  XLSX.writeFile(wb, filename);
 }
 
 export function exportOpnameToExcel(records: StockOpnameRecord[]) {
@@ -276,21 +446,29 @@ export function exportAllDataToExcel(data: {
 }) {
   const wb = XLSX.utils.book_new();
 
-  const paymentRows = data.payments.map((r, idx) => ({
-    No: r.rowNo ?? idx + 1,
-    'Last Update': formatIsoToDmy(r.date),
-    SPV: r.spv || '',
-    'Canvasser ID': r.canvasserId || '',
-    'Canvasser Name': r.canvasserName,
-    'Product ID': r.productId || '',
-    'Product Name': r.productName || '',
-    'Total Product': r.totalProduct,
-    'Total Payment': r.nominal,
-    'Status Resi': r.status === 'sudah_upload' ? 'Sudah Upload' : 'Belum Upload',
-    'Nama Pengirim': r.senderName || '',
-    'Tanggal Transfer': r.transferDate ? formatIsoToDmy(r.transferDate) : '',
-    'File Resi': r.resiFilename || '',
-  }));
+  const origin = resolveAppOrigin();
+  const paymentWs =
+    data.payments.length > 0
+      ? buildPaymentWorksheet(data.payments, { appOrigin: origin })
+      : XLSX.utils.json_to_sheet([
+          {
+            No: 1,
+            'Last Update': '28/11/2026',
+            SPV: '',
+            'Canvasser ID': '',
+            'Canvasser Name': '',
+            'Product ID': '',
+            'Product Name': '',
+            'Total Product': 0,
+            'Total Payment': 0,
+            'Status Resi': 'Belum Upload',
+            'Nama Pengirim': '',
+            'Tanggal Transfer': '',
+            'File Resi': '',
+            'Link Bukti Payment': '',
+            Catatan: '',
+          },
+        ]);
 
   const gudangRows = data.gudang.map((g, idx) => ({
     No: idx + 1,
@@ -326,27 +504,7 @@ export function exportAllDataToExcel(data: {
     }))
   );
 
-  XLSX.utils.book_append_sheet(
-    wb,
-    XLSX.utils.json_to_sheet(
-      paymentRows.length > 0
-        ? paymentRows
-        : [
-            {
-              No: 1,
-              'Last Update': '28/11/2026',
-              SPV: '',
-              'Canvasser ID': '',
-              'Canvasser Name': '',
-              'Product ID': '',
-              'Product Name': '',
-              'Total Product': 0,
-              'Total Payment': 0,
-            },
-          ]
-    ),
-    'Payment'
-  );
+  XLSX.utils.book_append_sheet(wb, paymentWs, 'Payment');
   XLSX.utils.book_append_sheet(
     wb,
     XLSX.utils.json_to_sheet(

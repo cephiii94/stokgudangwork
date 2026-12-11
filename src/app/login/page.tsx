@@ -23,6 +23,15 @@ interface AuthStatusResponse {
   user: { id: string; name: string; email: string } | null;
 }
 
+function resolveSafeNextPath(): string {
+  if (typeof window === 'undefined') return '/';
+  const rawNext = new URLSearchParams(window.location.search).get('next') || '';
+  if (rawNext.startsWith('/') && !rawNext.startsWith('//')) {
+    return rawNext;
+  }
+  return '/';
+}
+
 export default function LoginPage() {
   const router = useRouter();
   const queryClient = useQueryClient();
@@ -46,7 +55,12 @@ export default function LoginPage() {
         setAuthConfigured(Boolean(json.authConfigured));
         setAllowInitialSignup(json.hasUsers === false);
         if (json.user) {
-          router.replace('/');
+          const nextPath = resolveSafeNextPath();
+          if (nextPath.startsWith('/api/')) {
+            window.location.assign(nextPath);
+          } else {
+            router.replace(nextPath);
+          }
         }
       })
       .catch(() => {
@@ -129,7 +143,7 @@ export default function LoginPage() {
 
       // Bersihkan seluruh cache React Query & muat ulang penuh agar user/role baru langsung aktif tanpa refresh manual
       queryClient.clear();
-      window.location.assign('/');
+      window.location.assign(resolveSafeNextPath());
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : 'Autentikasi gagal.',

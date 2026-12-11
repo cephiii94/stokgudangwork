@@ -18,7 +18,6 @@ import {
   Wallet,
   X,
   Search,
-  Download,
   ShieldCheck,
   Package,
   Camera,
@@ -41,7 +40,7 @@ import {
   usePayments,
   useSavePayment,
 } from '@/hooks/use-payments';
-import { exportPaymentsToExcel } from '@/lib/excel';
+import { PaymentExportActions } from '@/components/payment-export-actions';
 import { cn, formatNumber, formatRupiah } from '@/lib/utils';
 import type { PaymentRecord, PaymentStatus } from '@/types/stock';
 
@@ -184,27 +183,6 @@ export default function PaymentPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [mobileExtraFilterOpen, setMobileExtraFilterOpen] = useState(false);
 
-  const handleMonthChange = (nextMonth: string) => {
-    setFilterMonth(nextMonth);
-    if (
-      filterDate &&
-      (nextMonth === 'All' || !filterDate.startsWith(nextMonth))
-    ) {
-      setFilterDate('');
-    }
-  };
-
-  const handleDateChange = (nextDate: string) => {
-    setFilterDate(nextDate);
-    if (
-      nextDate &&
-      filterMonth !== 'All' &&
-      !nextDate.startsWith(filterMonth)
-    ) {
-      setFilterMonth('All');
-    }
-  };
-
   // Auto-terapkan filter SPV / Canvasser saat user SPV atau Canvasser login (derived state)
   const filterSpv =
     selectedSpv ??
@@ -317,23 +295,86 @@ export default function PaymentPage() {
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [rawRecords]);
 
-  const canvasserOptions = useMemo(() => {
+  // Opsi dropdown filter Canvasser: hanya canvasser di bawah SPV aktif
+  // yang benar-benar memiliki payment pada bulan / tanggal aktif
+  const filterCanvasserOptions = useMemo(() => {
     const set = new Set<string>();
-    const sourceRecords =
-      filterSpv === 'All'
-        ? rawRecords
-        : rawRecords.filter((r) => r.spv === filterSpv);
+    for (const rec of rawRecords) {
+      if (filterMonth !== 'All' && !rec.date.startsWith(filterMonth)) continue;
+      if (filterDate && rec.date !== filterDate) continue;
+      if (filterSpv !== 'All' && rec.spv !== filterSpv) continue;
+      if (rec.canvasserName) set.add(rec.canvasserName);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [rawRecords, filterMonth, filterDate, filterSpv]);
+
+  // Opsi autocomplete untuk form Tambah/Edit Payment manual (lintas tanggal)
+  const formCanvasserOptions = useMemo(() => {
+    const set = new Set<string>();
+    const cleanFormSpv = spv.trim();
+    const sourceRecords = cleanFormSpv
+      ? rawRecords.filter((r) => r.spv === cleanFormSpv)
+      : rawRecords;
 
     for (const rec of sourceRecords) {
       if (rec.canvasserName) set.add(rec.canvasserName);
     }
-    if (filterSpv === 'All') {
+    if (!cleanFormSpv) {
       for (const item of stockData?.canvasserProducts ?? []) {
         if (item.canvasser) set.add(item.canvasser);
       }
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [stockData?.canvasserProducts, rawRecords, filterSpv]);
+  }, [stockData?.canvasserProducts, rawRecords, spv]);
+
+  const resetCanvasserIfNotInPeriod = (
+    nextMonth: string,
+    nextDate: string,
+    nextSpv: string
+  ) => {
+    if (filterCanvasser === 'All') return;
+    // Jangan reset otomatis jika user role canvasser sedang melihat filter dirinya sendiri
+    if (
+      authStatus?.user?.role === 'canvasser' &&
+      filterCanvasser === authStatus.user.canvasserName
+    ) {
+      return;
+    }
+    const stillHasPayment = rawRecords.some((rec) => {
+      if (rec.canvasserName !== filterCanvasser) return false;
+      if (nextSpv !== 'All' && rec.spv !== nextSpv) return false;
+      if (nextMonth !== 'All' && !rec.date.startsWith(nextMonth)) return false;
+      if (nextDate && rec.date !== nextDate) return false;
+      return true;
+    });
+    if (!stillHasPayment) {
+      setFilterCanvasser('All');
+    }
+  };
+
+  const handleMonthChange = (nextMonth: string) => {
+    const nextDate =
+      filterDate && (nextMonth === 'All' || !filterDate.startsWith(nextMonth))
+        ? ''
+        : filterDate;
+    setFilterMonth(nextMonth);
+    if (nextDate !== filterDate) {
+      setFilterDate(nextDate);
+    }
+    resetCanvasserIfNotInPeriod(nextMonth, nextDate, filterSpv);
+  };
+
+  const handleDateChange = (nextDate: string) => {
+    const nextMonth =
+      nextDate && filterMonth !== 'All' && !nextDate.startsWith(filterMonth)
+        ? 'All'
+        : filterMonth;
+    setFilterDate(nextDate);
+    if (nextMonth !== filterMonth) {
+      setFilterMonth(nextMonth);
+    }
+    resetCanvasserIfNotInPeriod(nextMonth, nextDate, filterSpv);
+  };
 
   // Gabungkan data per Canvasser + Tanggal agar 1 baris = 1 tagihan harian per canvasser
   const allDateGroups = useMemo<PaymentDateGroup[]>(() => {
@@ -477,10 +518,118 @@ export default function PaymentPage() {
     return baseFilteredGroups.filter((g) => g.status === filterStatus);
   }, [baseFilteredGroups, filterStatus]);
 
-  const filteredRecordsForExport = useMemo(
-    () => groupedPayments.flatMap((g) => g.records),
-    [groupedPayments]
-  );
+  // Sumber data untuk Export Modal: mengikuti filter SPV/Canvasser/Status/Search
+  // namun TANPA memotong bulan/tanggal agar user bebas memilih bulan atau rentang tanggal di modal export
+  const exportSourceRecords = useMemo(() => {
+    const map = new Map<string, PaymentRecord[]>();
+    for (const r of rawRecords) {
+      if (filterSpv !== 'All' && r.spv !== filterSpv) continue;
+      if (filterCanvasser !== 'All' && r.canvasserName !== filterCanvasser) {
+        continue;
+      }
+      const key = buildPaymentGroupKey(r);
+      const list = map.get(key);
+      if (list) list.push(r);
+      else map.set(key, [r]);
+    }
+
+    const q = searchQuery.trim().toLowerCase();
+    const matchedGroups: Array<{
+      date: string;
+      firstRowNo: number | null;
+      canvasserName: string;
+      records: PaymentRecord[];
+    }> = [];
+
+    for (const items of map.values()) {
+      const sortedItems = [...items].sort((a, b) => {
+        const noA = a.rowNo ?? 999999;
+        const noB = b.rowNo ?? 999999;
+        if (noA !== noB) return noA - noB;
+        return (a.productName || '').localeCompare(b.productName || '');
+      });
+
+      const uploadedCount = sortedItems.filter(
+        (item) => item.status === 'sudah_upload' || Boolean(item.resiKey)
+      ).length;
+      const groupStatus: PaymentStatus =
+        sortedItems.length > 0 && uploadedCount === sortedItems.length
+          ? 'sudah_upload'
+          : 'belum_upload';
+
+      if (filterStatus !== 'All' && groupStatus !== filterStatus) {
+        continue;
+      }
+
+      if (q) {
+        const hit = sortedItems.some(
+          (r) =>
+            r.date.toLowerCase().includes(q) ||
+            r.spv.toLowerCase().includes(q) ||
+            r.senderName.toLowerCase().includes(q) ||
+            r.canvasserName.toLowerCase().includes(q) ||
+            r.canvasserId.toLowerCase().includes(q) ||
+            r.productName.toLowerCase().includes(q) ||
+            r.productId.toLowerCase().includes(q) ||
+            r.kode.toLowerCase().includes(q)
+        );
+        if (!hit) continue;
+      }
+
+      const first = sortedItems[0];
+      let firstRowNo: number | null = null;
+      for (const item of sortedItems) {
+        if (
+          item.rowNo !== null &&
+          (firstRowNo === null || item.rowNo < firstRowNo)
+        ) {
+          firstRowNo = item.rowNo;
+        }
+      }
+
+      matchedGroups.push({
+        date: first.date,
+        firstRowNo,
+        canvasserName: first.canvasserName,
+        records: sortedItems,
+      });
+    }
+
+    matchedGroups.sort((a, b) => {
+      if (a.date !== b.date) return b.date.localeCompare(a.date);
+      const noA = a.firstRowNo ?? 999999;
+      const noB = b.firstRowNo ?? 999999;
+      if (noA !== noB) return noA - noB;
+      return a.canvasserName.localeCompare(b.canvasserName);
+    });
+
+    return matchedGroups.flatMap((g) => g.records);
+  }, [rawRecords, filterSpv, filterCanvasser, filterStatus, searchQuery]);
+
+  const exportFilterMeta = useMemo(() => {
+    const labelParts: string[] = [];
+    const slugParts: string[] = [];
+    if (filterSpv !== 'All') {
+      labelParts.push(`SPV: ${filterSpv}`);
+      slugParts.push(filterSpv);
+    }
+    if (filterCanvasser !== 'All') {
+      labelParts.push(`Canvasser: ${filterCanvasser}`);
+      slugParts.push(filterCanvasser);
+    }
+    if (filterStatus !== 'All') {
+      labelParts.push(
+        `Status: ${filterStatus === 'sudah_upload' ? 'Sudah Upload' : 'Belum Upload'}`
+      );
+    }
+    if (searchQuery.trim()) {
+      labelParts.push(`Cari: "${searchQuery.trim()}"`);
+    }
+    return {
+      baseFilterLabel: labelParts.length > 0 ? labelParts.join(' • ') : undefined,
+      baseFilenameSuffix: slugParts.join('-') || undefined,
+    };
+  }, [filterSpv, filterCanvasser, filterStatus, searchQuery]);
 
   const detailGroup = useMemo(() => {
     if (!detailGroupKey) return null;
@@ -551,7 +700,7 @@ export default function PaymentPage() {
     setDate(preset?.date || new Date().toISOString().slice(0, 10));
     setSpv(preset?.spv ?? spvOptions[0] ?? '');
     setCanvasserId(preset?.canvasserId ?? '');
-    setCanvasserName(preset?.canvasserName ?? canvasserOptions[0] ?? '');
+    setCanvasserName(preset?.canvasserName ?? formCanvasserOptions[0] ?? '');
     setProductId('');
     setProductName('');
     setTotalProduct('1');
@@ -802,15 +951,13 @@ export default function PaymentPage() {
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => exportPaymentsToExcel(filteredRecordsForExport)}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-2.5 py-1.5 font-semibold text-[var(--text-primary)] hover:border-[var(--brand-primary)] md:px-3"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Export Excel</span>
-            <span className="sm:hidden">Excel</span>
-          </button>
+          <PaymentExportActions
+            records={exportSourceRecords}
+            initialMonth={filterMonth !== 'All' ? filterMonth : undefined}
+            initialDate={filterDate || undefined}
+            baseFilenameSuffix={exportFilterMeta.baseFilenameSuffix}
+            baseFilterLabel={exportFilterMeta.baseFilterLabel}
+          />
           {isAdmin && (
             <Link
               href="/admin"
@@ -986,8 +1133,20 @@ export default function PaymentPage() {
               onChange={(e) => setFilterCanvasser(e.target.value)}
               className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-2.5 py-2 text-xs font-medium text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
             >
-              <option value="All">Semua Canvasser</option>
-              {canvasserOptions.map((name) => (
+              <option value="All">
+                {filterSpv !== 'All' || filterDate || filterMonth !== 'All'
+                  ? filterCanvasserOptions.length > 0
+                    ? `Semua Canvasser (${filterCanvasserOptions.length})`
+                    : 'Tidak ada canvasser'
+                  : 'Semua Canvasser'}
+              </option>
+              {filterCanvasser !== 'All' &&
+                !filterCanvasserOptions.includes(filterCanvasser) && (
+                  <option value={filterCanvasser}>
+                    {filterCanvasser} (0 payment)
+                  </option>
+                )}
+              {filterCanvasserOptions.map((name) => (
                 <option key={name} value={name}>
                   {name}
                 </option>
@@ -1200,8 +1359,20 @@ export default function PaymentPage() {
               onChange={(e) => setFilterCanvasser(e.target.value)}
               className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
             >
-              <option value="All">Semua Canvasser</option>
-              {canvasserOptions.map((name) => (
+              <option value="All">
+                {filterSpv !== 'All' || filterDate || filterMonth !== 'All'
+                  ? filterCanvasserOptions.length > 0
+                    ? `Semua Canvasser (${filterCanvasserOptions.length})`
+                    : 'Tidak ada canvasser'
+                  : 'Semua Canvasser'}
+              </option>
+              {filterCanvasser !== 'All' &&
+                !filterCanvasserOptions.includes(filterCanvasser) && (
+                  <option value={filterCanvasser}>
+                    {filterCanvasser} (0 payment)
+                  </option>
+                )}
+              {filterCanvasserOptions.map((name) => (
                 <option key={name} value={name}>
                   {name}
                 </option>
@@ -2380,7 +2551,7 @@ export default function PaymentPage() {
                 className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
               />
               <datalist id="canvasser-datalist">
-                {canvasserOptions.map((name) => (
+                {formCanvasserOptions.map((name) => (
                   <option key={name} value={name} />
                 ))}
               </datalist>

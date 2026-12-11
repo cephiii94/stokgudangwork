@@ -29,6 +29,7 @@ import {
 import { useQueryClient } from '@tanstack/react-query';
 import { AppShell } from '@/components/app-shell';
 import { AdminUsersTab } from '@/components/admin-users-tab';
+import { PaymentExportActions } from '@/components/payment-export-actions';
 import { PaginationBar } from '@/components/ui/pagination-bar';
 import { useConfirm, useToast } from '@/components/providers';
 import { usePagination } from '@/hooks/use-pagination';
@@ -47,7 +48,6 @@ import {
   exportCanvasserToExcel,
   exportGudangToExcel,
   exportOpnameToExcel,
-  exportPaymentsToExcel,
   parseExcelOrCsvFile,
 } from '@/lib/excel';
 import { cn, formatNumber, formatRupiah } from '@/lib/utils';
@@ -1100,15 +1100,40 @@ export default function AdminDataPage() {
                   : 'Data di sini langsung tersinkron ke halaman Payment & Upload Resi'}
               </p>
             </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => exportPaymentsToExcel(filteredPayments)}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-color)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--brand-primary)]"
-              >
-                <Download className="h-3.5 w-3.5" />
-                Export Excel
-              </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <PaymentExportActions
+                records={filteredPayments}
+                compact
+                baseFilenameSuffix={
+                  [
+                    selectedFileRecord
+                      ? selectedFileRecord.fileName.replace(/\.[^.]+$/, '')
+                      : '',
+                    paymentSpvFilter !== 'All' ? paymentSpvFilter : '',
+                  ]
+                    .filter(Boolean)
+                    .join('-') || undefined
+                }
+                baseFilterLabel={
+                  [
+                    selectedFileRecord
+                      ? `File: ${selectedFileRecord.fileName}`
+                      : '',
+                    paymentSpvFilter !== 'All'
+                      ? `SPV: ${paymentSpvFilter}`
+                      : '',
+                    paymentStatusFilter !== 'All'
+                      ? `Status: ${
+                          paymentStatusFilter === 'sudah_upload'
+                            ? 'Sudah Upload'
+                            : 'Belum Upload'
+                        }`
+                      : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' • ') || undefined
+                }
+              />
               <Link
                 href="/payment"
                 className="inline-flex items-center gap-1 rounded-xl bg-[var(--brand-primary)]/10 px-3 py-1.5 text-xs font-semibold text-[var(--brand-primary)] hover:bg-[var(--brand-primary)] hover:text-white"
