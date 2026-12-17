@@ -29,6 +29,7 @@ import {
   Layers,
 } from 'lucide-react';
 import { AppShell } from '@/components/app-shell';
+import { ActionMenu } from '@/components/ui/action-menu';
 import { Modal } from '@/components/ui/modal';
 import { PaginationBar } from '@/components/ui/pagination-bar';
 import { useConfirm, useToast } from '@/components/providers';
@@ -1680,7 +1681,7 @@ export default function PaymentPage() {
                 <th className="px-3 py-3 text-right">Total Qty</th>
                 <th className="px-3 py-3 text-right">Total Payment</th>
                 <th className="px-3 py-3">Status</th>
-                <th className="px-4 py-3 text-right">Aksi</th>
+                <th className="w-12 px-3 py-3" aria-label="Menu" />
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-color)]">
@@ -1717,9 +1718,6 @@ export default function PaymentPage() {
                 </tr>
               ) : (
                 paymentPagination.paginatedItems.map((group, idx) => {
-                  const meta =
-                    STATUS_META[group.status] ?? STATUS_META.belum_upload;
-                  const StatusIcon = meta.icon;
                   const resiRec = group.primaryResiRecord;
                   const isPdf = resiRec?.resiMimeType === 'application/pdf';
 
@@ -1758,89 +1756,75 @@ export default function PaymentPage() {
                         {formatRupiah(group.totalNominal)}
                       </td>
                       <td
-                        className="px-3 py-3"
+                        className="whitespace-nowrap px-3 py-3"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <div className="space-y-1.5">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span
-                              className={cn(
-                                'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-semibold whitespace-nowrap',
-                                meta.badgeCls
-                              )}
-                            >
-                              <StatusIcon className="h-3 w-3" />
-                              {group.isPartialUpload
-                                ? `Sebagian (${group.uploadedRecordCount}/${group.productCount})`
-                                : meta.label}
-                            </span>
-
-                            {resiRec && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  handleOpenPreview(resiRec, group)
-                                }
-                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2 py-1 text-[11px] font-semibold text-emerald-700 transition hover:border-emerald-400 hover:bg-emerald-100/70 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
-                                title="Lihat Bukti Resi"
-                              >
-                                {isPdf ? (
-                                  <FileText className="h-3.5 w-3.5" />
-                                ) : (
-                                  <ImageIcon className="h-3.5 w-3.5" />
-                                )}
-                                <span>Lihat Resi</span>
-                              </button>
-                            )}
-
-                            <button
-                              type="button"
-                              onClick={() => openQuickResiModal(group)}
-                              className={cn(
-                                'inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition whitespace-nowrap',
-                                group.status === 'sudah_upload'
-                                  ? 'border border-[var(--border-color)] text-[var(--text-secondary)] hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)]'
-                                  : 'bg-[var(--brand-primary)] text-white hover:bg-[var(--brand-primary-dark)]'
-                              )}
-                              title={
-                                group.status === 'sudah_upload'
-                                  ? 'Upload Ulang Bukti Resi'
-                                  : 'Upload 1 Bukti Resi untuk Tanggal Ini'
-                              }
-                            >
-                              <UploadCloud className="h-3.5 w-3.5" />
-                              <span>
-                                {group.status === 'sudah_upload'
-                                  ? 'Ganti Resi'
-                                  : 'Upload'}
-                              </span>
-                            </button>
-                          </div>
-
-                          {(group.senderName || group.transferDate) && (
-                            <p className="max-w-[260px] truncate text-[10px] text-[var(--text-muted)]">
-                              {group.senderName || '-'}
-                              {group.transferDate
-                                ? ` • ${group.transferDate}`
-                                : ''}
-                            </p>
-                          )}
-                        </div>
-                      </td>
-                      <td
-                        className="px-4 py-3"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <div className="flex items-center justify-end">
+                        {resiRec ? (
                           <button
                             type="button"
-                            onClick={() => setDetailGroupKey(group.groupKey)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-color)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-secondary)] transition hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)]"
-                            title="Lihat Detail Produk & Qty"
+                            onClick={() => handleOpenPreview(resiRec, group)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-700 transition hover:border-emerald-400 hover:bg-emerald-100/70 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
+                            title={
+                              group.senderName || group.transferDate
+                                ? `Pengirim: ${group.senderName || '-'}${
+                                    group.transferDate
+                                      ? ` • Tgl TF: ${group.transferDate}`
+                                      : ''
+                                  }`
+                                : 'Lihat Bukti Resi'
+                            }
                           >
-                            <Eye className="h-3.5 w-3.5" />
-                            <span>Detail</span>
+                            {isPdf ? (
+                              <FileText className="h-3.5 w-3.5" />
+                            ) : (
+                              <ImageIcon className="h-3.5 w-3.5" />
+                            )}
+                            <span>
+                              {group.isPartialUpload
+                                ? `Lihat Resi (${group.uploadedRecordCount}/${group.productCount})`
+                                : 'Lihat Resi'}
+                            </span>
                           </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => openQuickResiModal(group)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-[var(--brand-primary)] px-2.5 py-1.5 text-[11px] font-semibold text-white transition hover:bg-[var(--brand-primary-dark)]"
+                            title="Upload 1 Bukti Resi untuk Tanggal Ini"
+                          >
+                            <UploadCloud className="h-3.5 w-3.5" />
+                            <span>Upload</span>
+                          </button>
+                        )}
+                      </td>
+                      <td
+                        className="px-3 py-3 text-right"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="flex justify-end">
+                          <ActionMenu
+                            ariaLabel={`Menu ${group.canvasserName}`}
+                            items={[
+                              {
+                                id: 'detail',
+                                label: 'Detail Produk & Qty',
+                                icon: <Eye className="h-3.5 w-3.5" />,
+                                onClick: () =>
+                                  setDetailGroupKey(group.groupKey),
+                              },
+                              {
+                                id: 'upload-or-replace',
+                                label: resiRec
+                                  ? group.isPartialUpload
+                                    ? 'Lengkapi Resi'
+                                    : 'Ganti Resi'
+                                  : 'Upload Bukti Resi',
+                                icon: <UploadCloud className="h-3.5 w-3.5" />,
+                                variant: 'primary',
+                                onClick: () => openQuickResiModal(group),
+                              },
+                            ]}
+                          />
                         </div>
                       </td>
                     </tr>
