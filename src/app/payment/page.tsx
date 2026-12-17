@@ -168,6 +168,20 @@ function formatMonthLabel(ym: string): string {
   return monthName ? `${monthName} ${match[1]}` : ym;
 }
 
+function normalizeFilterText(value: string | null | undefined): string {
+  return (value ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function isSameFilterValue(
+  a: string | null | undefined,
+  b: string | null | undefined
+): boolean {
+  return (
+    normalizeFilterText(a).toLowerCase() ===
+    normalizeFilterText(b).toLowerCase()
+  );
+}
+
 export default function PaymentPage() {
   const { showToast } = useToast();
   const confirm = useConfirm();
@@ -183,19 +197,6 @@ export default function PaymentPage() {
   const [filterStatus, setFilterStatus] = useState('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [mobileExtraFilterOpen, setMobileExtraFilterOpen] = useState(false);
-
-  // Auto-terapkan filter SPV / Canvasser saat user SPV atau Canvasser login (derived state)
-  const filterSpv =
-    selectedSpv ??
-    (authStatus?.user?.role === 'supervisor' && authStatus.user.spvName
-      ? authStatus.user.spvName
-      : 'All');
-
-  const filterCanvasser =
-    selectedCanvasser ??
-    (authStatus?.user?.role === 'canvasser' && authStatus.user.canvasserName
-      ? authStatus.user.canvasserName
-      : 'All');
 
   // Ambil seluruh data sekali, lalu filter Bulan/Tanggal/SPV/Canvasser/Status/Search secara instan di client
   // agar opsi dropdown Bulan/SPV & counter tab status mobile selalu lengkap tanpa kedip loading
@@ -289,24 +290,73 @@ export default function PaymentPage() {
   }, [rawRecords]);
 
   const spvOptions = useMemo(() => {
-    const set = new Set<string>();
+    const map = new Map<string, string>();
     for (const rec of rawRecords) {
-      if (rec.spv) set.add(rec.spv);
+      const clean = normalizeFilterText(rec.spv);
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (!map.has(key)) map.set(key, clean);
     }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
   }, [rawRecords]);
+
+  // Default filter SPV / Canvasser saat user SPV atau Canvasser login (cocokkan case-insensitive ke opsi yang ada)
+  const userRole = authStatus?.user?.role;
+  const userSpvName = authStatus?.user?.spvName;
+  const userCanvasserName = authStatus?.user?.canvasserName;
+
+  const defaultSpv = useMemo(() => {
+    if (userRole !== 'supervisor' || !userSpvName) {
+      return 'All';
+    }
+    const clean = normalizeFilterText(userSpvName);
+    if (!clean) return 'All';
+    const matched = spvOptions.find((opt) => isSameFilterValue(opt, clean));
+    return matched ?? clean;
+  }, [userRole, userSpvName, spvOptions]);
+
+  const defaultCanvasser = useMemo(() => {
+    if (userRole !== 'canvasser' || !userCanvasserName) {
+      return 'All';
+    }
+    const clean = normalizeFilterText(userCanvasserName);
+    if (!clean) return 'All';
+    for (const rec of rawRecords) {
+      const recName = normalizeFilterText(rec.canvasserName);
+      if (recName && isSameFilterValue(recName, clean)) {
+        return recName;
+      }
+    }
+    return clean;
+  }, [userRole, userCanvasserName, rawRecords]);
+
+  const filterSpv = selectedSpv ?? defaultSpv;
+  const filterCanvasser = selectedCanvasser ?? defaultCanvasser;
+
+  const hasActiveFilter =
+    filterMonth !== 'All' ||
+    Boolean(filterDate) ||
+    !isSameFilterValue(filterSpv, defaultSpv) ||
+    !isSameFilterValue(filterCanvasser, defaultCanvasser) ||
+    filterStatus !== 'All' ||
+    Boolean(searchQuery.trim());
 
   // Opsi dropdown filter Canvasser: hanya canvasser di bawah SPV aktif
   // yang benar-benar memiliki payment pada bulan / tanggal aktif
   const filterCanvasserOptions = useMemo(() => {
-    const set = new Set<string>();
+    const map = new Map<string, string>();
     for (const rec of rawRecords) {
       if (filterMonth !== 'All' && !rec.date.startsWith(filterMonth)) continue;
       if (filterDate && rec.date !== filterDate) continue;
-      if (filterSpv !== 'All' && rec.spv !== filterSpv) continue;
-      if (rec.canvasserName) set.add(rec.canvasserName);
+      if (filterSpv !== 'All' && !isSameFilterValue(rec.spv, filterSpv)) {
+        continue;
+      }
+      const clean = normalizeFilterText(rec.canvasserName);
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (!map.has(key)) map.set(key, clean);
     }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
   }, [rawRecords, filterMonth, filterDate, filterSpv]);
 
   // Opsi autocomplete untuk form Tambah/Edit Payment manual (lintas tanggal)
@@ -314,7 +364,7 @@ export default function PaymentPage() {
     const set = new Set<string>();
     const cleanFormSpv = spv.trim();
     const sourceRecords = cleanFormSpv
-      ? rawRecords.filter((r) => r.spv === cleanFormSpv)
+      ? rawRecords.filter((r) => isSameFilterValue(r.spv, cleanFormSpv))
       : rawRecords;
 
     for (const rec of sourceRecords) {
@@ -337,13 +387,15 @@ export default function PaymentPage() {
     // Jangan reset otomatis jika user role canvasser sedang melihat filter dirinya sendiri
     if (
       authStatus?.user?.role === 'canvasser' &&
-      filterCanvasser === authStatus.user.canvasserName
+      isSameFilterValue(filterCanvasser, defaultCanvasser)
     ) {
       return;
     }
     const stillHasPayment = rawRecords.some((rec) => {
-      if (rec.canvasserName !== filterCanvasser) return false;
-      if (nextSpv !== 'All' && rec.spv !== nextSpv) return false;
+      if (!isSameFilterValue(rec.canvasserName, filterCanvasser)) return false;
+      if (nextSpv !== 'All' && !isSameFilterValue(rec.spv, nextSpv)) {
+        return false;
+      }
       if (nextMonth !== 'All' && !rec.date.startsWith(nextMonth)) return false;
       if (nextDate && rec.date !== nextDate) return false;
       return true;
@@ -377,6 +429,20 @@ export default function PaymentPage() {
     resetCanvasserIfNotInPeriod(nextMonth, nextDate, filterSpv);
   };
 
+  const handleSpvChange = (nextSpv: string) => {
+    setFilterSpv(nextSpv);
+    resetCanvasserIfNotInPeriod(filterMonth, filterDate, nextSpv);
+  };
+
+  const handleResetFilters = () => {
+    setFilterMonth('All');
+    setFilterDate('');
+    setFilterSpv(null);
+    setFilterCanvasser(null);
+    setFilterStatus('All');
+    setSearchQuery('');
+  };
+
   // Gabungkan data per Canvasser + Tanggal agar 1 baris = 1 tagihan harian per canvasser
   const allDateGroups = useMemo<PaymentDateGroup[]>(() => {
     const map = new Map<string, PaymentRecord[]>();
@@ -384,8 +450,13 @@ export default function PaymentPage() {
     for (const r of rawRecords) {
       if (filterMonth !== 'All' && !r.date.startsWith(filterMonth)) continue;
       if (filterDate && r.date !== filterDate) continue;
-      if (filterSpv !== 'All' && r.spv !== filterSpv) continue;
-      if (filterCanvasser !== 'All' && r.canvasserName !== filterCanvasser) {
+      if (filterSpv !== 'All' && !isSameFilterValue(r.spv, filterSpv)) {
+        continue;
+      }
+      if (
+        filterCanvasser !== 'All' &&
+        !isSameFilterValue(r.canvasserName, filterCanvasser)
+      ) {
         continue;
       }
       const key = buildPaymentGroupKey(r);
@@ -486,6 +557,8 @@ export default function PaymentPage() {
         g.date.toLowerCase().includes(q) ||
         g.spv.toLowerCase().includes(q) ||
         g.senderName.toLowerCase().includes(q) ||
+        (g.transferDate ?? '').toLowerCase().includes(q) ||
+        g.catatan.toLowerCase().includes(q) ||
         g.canvasserName.toLowerCase().includes(q) ||
         g.canvasserId.toLowerCase().includes(q)
       ) {
@@ -493,6 +566,10 @@ export default function PaymentPage() {
       }
       return g.records.some(
         (r) =>
+          r.spv.toLowerCase().includes(q) ||
+          r.senderName.toLowerCase().includes(q) ||
+          (r.transferDate ?? '').toLowerCase().includes(q) ||
+          r.catatan.toLowerCase().includes(q) ||
           r.productName.toLowerCase().includes(q) ||
           r.productId.toLowerCase().includes(q) ||
           r.kode.toLowerCase().includes(q)
@@ -524,8 +601,13 @@ export default function PaymentPage() {
   const exportSourceRecords = useMemo(() => {
     const map = new Map<string, PaymentRecord[]>();
     for (const r of rawRecords) {
-      if (filterSpv !== 'All' && r.spv !== filterSpv) continue;
-      if (filterCanvasser !== 'All' && r.canvasserName !== filterCanvasser) {
+      if (filterSpv !== 'All' && !isSameFilterValue(r.spv, filterSpv)) {
+        continue;
+      }
+      if (
+        filterCanvasser !== 'All' &&
+        !isSameFilterValue(r.canvasserName, filterCanvasser)
+      ) {
         continue;
       }
       const key = buildPaymentGroupKey(r);
@@ -568,6 +650,8 @@ export default function PaymentPage() {
             r.date.toLowerCase().includes(q) ||
             r.spv.toLowerCase().includes(q) ||
             r.senderName.toLowerCase().includes(q) ||
+            (r.transferDate ?? '').toLowerCase().includes(q) ||
+            r.catatan.toLowerCase().includes(q) ||
             r.canvasserName.toLowerCase().includes(q) ||
             r.canvasserId.toLowerCase().includes(q) ||
             r.productName.toLowerCase().includes(q) ||
@@ -655,6 +739,11 @@ export default function PaymentPage() {
       totalNominal += g.totalNominal;
       totalProductQty += g.totalProductQty;
       totalItemRows += g.productCount;
+    }
+
+    // Ringkasan progres Sudah/Belum Upload selalu dihitung sebelum filter status
+    // agar kartu toggle status tidak berubah jadi 100% atau 0 saat salah satu status aktif
+    for (const g of baseFilteredGroups) {
       if (g.status === 'sudah_upload') {
         sudahUploadCount += 1;
       } else {
@@ -667,11 +756,12 @@ export default function PaymentPage() {
       totalNominal,
       totalProductQty,
       totalItemRows,
+      totalGroupsBeforeStatus: baseFilteredGroups.length,
       sudahUploadCount,
       belumUploadCount,
       belumUploadNominal,
     };
-  }, [groupedPayments]);
+  }, [groupedPayments, baseFilteredGroups]);
 
   const validateReceiptFile = (file: File): boolean => {
     const allowed = [
@@ -1018,12 +1108,12 @@ export default function PaymentPage() {
             <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 md:h-4 md:w-4" />
           </div>
           <p className="mt-1.5 text-base font-bold text-emerald-600 dark:text-emerald-400 md:mt-2 md:text-xl">
-            {stats.sudahUploadCount} / {groupedPayments.length}
+            {stats.sudahUploadCount} / {stats.totalGroupsBeforeStatus}
           </p>
           <p className="mt-0.5 text-[10px] text-[var(--text-muted)] md:mt-1 md:text-[11px]">
-            {groupedPayments.length > 0
+            {stats.totalGroupsBeforeStatus > 0
               ? `${Math.round(
-                  (stats.sudahUploadCount / groupedPayments.length) * 100
+                  (stats.sudahUploadCount / stats.totalGroupsBeforeStatus) * 100
                 )}% tagihan terlampir`
               : 'Belum ada data'}
           </p>
@@ -1110,13 +1200,14 @@ export default function PaymentPage() {
             </label>
             <select
               value={filterSpv}
-              onChange={(e) => {
-                setFilterSpv(e.target.value);
-                setFilterCanvasser('All');
-              }}
+              onChange={(e) => handleSpvChange(e.target.value)}
               className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-2.5 py-2 text-xs font-medium text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
             >
               <option value="All">Semua SPV</option>
+              {filterSpv !== 'All' &&
+                !spvOptions.some((name) => isSameFilterValue(name, filterSpv)) && (
+                  <option value={filterSpv}>{filterSpv} (0 payment)</option>
+                )}
               {spvOptions.map((name) => (
                 <option key={name} value={name}>
                   {name}
@@ -1142,7 +1233,9 @@ export default function PaymentPage() {
                   : 'Semua Canvasser'}
               </option>
               {filterCanvasser !== 'All' &&
-                !filterCanvasserOptions.includes(filterCanvasser) && (
+                !filterCanvasserOptions.some((name) =>
+                  isSameFilterValue(name, filterCanvasser)
+                ) && (
                   <option value={filterCanvasser}>
                     {filterCanvasser} (0 payment)
                   </option>
@@ -1197,14 +1290,7 @@ export default function PaymentPage() {
         </div>
 
         {/* Panel Filter Bulan & Tanggal + Reset + Tambah (Admin) */}
-        {(mobileExtraFilterOpen ||
-          filterMonth !== 'All' ||
-          filterDate ||
-          filterSpv !== 'All' ||
-          filterCanvasser !== 'All' ||
-          filterStatus !== 'All' ||
-          searchQuery ||
-          isAdmin) && (
+        {(mobileExtraFilterOpen || hasActiveFilter || isAdmin) && (
           <div className="space-y-2.5 border-t border-[var(--border-color)] pt-2.5">
             {mobileExtraFilterOpen && (
               <div className="grid grid-cols-2 gap-2">
@@ -1228,53 +1314,46 @@ export default function PaymentPage() {
 
                 <div>
                   <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                    Tanggal (Last Update)
+                    Tanggal
                   </label>
-                  <input
-                    type="date"
-                    value={filterDate}
-                    onChange={(e) => handleDateChange(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-2.5 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
-                  />
+                  <div className="relative">
+                    <input
+                      type="date"
+                      value={filterDate}
+                      onChange={(e) => handleDateChange(e.target.value)}
+                      title="Filter berdasarkan Tanggal (Last Update)"
+                      className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-2.5 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
+                    />
+                  </div>
                 </div>
               </div>
             )}
 
-            <div className="flex items-center gap-2">
-              {(filterMonth !== 'All' ||
-                filterDate ||
-                filterSpv !== 'All' ||
-                filterCanvasser !== 'All' ||
-                filterStatus !== 'All' ||
-                searchQuery) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFilterMonth('All');
-                    setFilterDate('');
-                    setFilterSpv('All');
-                    setFilterCanvasser('All');
-                    setFilterStatus('All');
-                    setSearchQuery('');
-                  }}
-                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-color)] py-2 text-xs font-semibold text-[var(--text-secondary)]"
-                >
-                  <Filter className="h-3.5 w-3.5" />
-                  Reset Filter
-                </button>
-              )}
+            {(hasActiveFilter || isAdmin) && (
+              <div className="flex items-center gap-2">
+                {hasActiveFilter && (
+                  <button
+                    type="button"
+                    onClick={handleResetFilters}
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-color)] py-2 text-xs font-semibold text-[var(--text-secondary)]"
+                  >
+                    <Filter className="h-3.5 w-3.5" />
+                    Reset Filter
+                  </button>
+                )}
 
-              {isAdmin && (
-                <button
-                  type="button"
-                  onClick={() => openCreateModal()}
-                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--brand-primary)] py-2 text-xs font-semibold text-white shadow-xs"
-                >
-                  <Plus className="h-4 w-4" />
-                  Tambah Manual
-                </button>
-              )}
-            </div>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => openCreateModal()}
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--brand-primary)] py-2 text-xs font-semibold text-white shadow-xs"
+                  >
+                    <Plus className="h-4 w-4" />
+                    Tambah Manual
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -1295,8 +1374,18 @@ export default function PaymentPage() {
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="SPV / ID / Canvasser / Produk..."
-                className="w-52 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] py-2 pl-8 pr-3 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
+                className="w-52 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] py-2 pl-8 pr-7 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+                  aria-label="Hapus pencarian"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
           </div>
 
@@ -1320,14 +1409,28 @@ export default function PaymentPage() {
 
           <div>
             <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-              Last Update
+              Tanggal
             </label>
-            <input
-              type="date"
-              value={filterDate}
-              onChange={(e) => handleDateChange(e.target.value)}
-              className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
-            />
+            <div className="flex items-center gap-1">
+              <input
+                type="date"
+                value={filterDate}
+                onChange={(e) => handleDateChange(e.target.value)}
+                title="Filter berdasarkan Tanggal (Last Update)"
+                className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
+              />
+              {filterDate && (
+                <button
+                  type="button"
+                  onClick={() => handleDateChange('')}
+                  className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-page)] p-2 text-[var(--text-muted)] transition hover:border-[var(--brand-primary)] hover:text-[var(--text-primary)]"
+                  aria-label="Hapus filter tanggal"
+                  title="Hapus filter tanggal"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
           </div>
 
           <div>
@@ -1336,13 +1439,14 @@ export default function PaymentPage() {
             </label>
             <select
               value={filterSpv}
-              onChange={(e) => {
-                setFilterSpv(e.target.value);
-                setFilterCanvasser('All');
-              }}
+              onChange={(e) => handleSpvChange(e.target.value)}
               className="max-w-[200px] rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
             >
               <option value="All">Semua SPV</option>
+              {filterSpv !== 'All' &&
+                !spvOptions.some((name) => isSameFilterValue(name, filterSpv)) && (
+                  <option value={filterSpv}>{filterSpv} (0 payment)</option>
+                )}
               {spvOptions.map((name) => (
                 <option key={name} value={name}>
                   {name}
@@ -1358,7 +1462,7 @@ export default function PaymentPage() {
             <select
               value={filterCanvasser}
               onChange={(e) => setFilterCanvasser(e.target.value)}
-              className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
+              className="max-w-[200px] rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
             >
               <option value="All">
                 {filterSpv !== 'All' || filterDate || filterMonth !== 'All'
@@ -1368,7 +1472,9 @@ export default function PaymentPage() {
                   : 'Semua Canvasser'}
               </option>
               {filterCanvasser !== 'All' &&
-                !filterCanvasserOptions.includes(filterCanvasser) && (
+                !filterCanvasserOptions.some((name) =>
+                  isSameFilterValue(name, filterCanvasser)
+                ) && (
                   <option value={filterCanvasser}>
                     {filterCanvasser} (0 payment)
                   </option>
@@ -1390,28 +1496,20 @@ export default function PaymentPage() {
               onChange={(e) => setFilterStatus(e.target.value)}
               className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
             >
-              <option value="All">Semua Status</option>
-              <option value="belum_upload">Belum Upload</option>
-              <option value="sudah_upload">Sudah Upload</option>
+              <option value="All">Semua Status ({statusTabCounts.all})</option>
+              <option value="belum_upload">
+                Belum Upload ({statusTabCounts.belum})
+              </option>
+              <option value="sudah_upload">
+                Sudah Upload ({statusTabCounts.sudah})
+              </option>
             </select>
           </div>
 
-          {(filterMonth !== 'All' ||
-            filterDate ||
-            filterSpv !== 'All' ||
-            filterCanvasser !== 'All' ||
-            filterStatus !== 'All' ||
-            searchQuery) && (
+          {hasActiveFilter && (
             <button
               type="button"
-              onClick={() => {
-                setFilterMonth('All');
-                setFilterDate('');
-                setFilterSpv('All');
-                setFilterCanvasser('All');
-                setFilterStatus('All');
-                setSearchQuery('');
-              }}
+              onClick={handleResetFilters}
               className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-color)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             >
               <Filter className="h-3.5 w-3.5" />
@@ -1442,13 +1540,39 @@ export default function PaymentPage() {
           </h3>
           <div className="flex flex-wrap items-center gap-1.5">
             {filterMonth !== 'All' && (
-              <span className="rounded-full bg-indigo-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-600 dark:text-indigo-300">
+              <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-600 dark:text-indigo-300">
                 {formatMonthLabel(filterMonth)}
+                <button
+                  type="button"
+                  onClick={() => handleMonthChange('All')}
+                  aria-label="Hapus filter bulan"
+                  className="rounded-full p-0.5 hover:bg-indigo-500/20"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </span>
+            )}
+            {filterDate && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/10 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                {filterDate}
+                <button
+                  type="button"
+                  onClick={() => handleDateChange('')}
+                  aria-label="Hapus filter tanggal"
+                  className="rounded-full p-0.5 hover:bg-sky-500/20"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
               </span>
             )}
             {filterSpv !== 'All' && (
               <span className="max-w-[160px] truncate rounded-full bg-[var(--brand-primary)]/10 px-2.5 py-0.5 text-[11px] font-semibold text-[var(--brand-primary)]">
                 SPV: {filterSpv}
+              </span>
+            )}
+            {filterCanvasser !== 'All' && (
+              <span className="max-w-[160px] truncate rounded-full bg-slate-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-[var(--text-secondary)]">
+                {filterCanvasser}
               </span>
             )}
           </div>
