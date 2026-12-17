@@ -73,6 +73,7 @@ export function useSavePayment() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['payments'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-excel-files'] });
     },
   });
 }

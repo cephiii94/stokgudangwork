@@ -247,6 +247,23 @@ function buildImportKey(
   return fileKeyScope ? `${fileKeyScope}::${base}` : base;
 }
 
+function allocateUniqueImportKey(
+  baseKey: string,
+  usedKeys: Set<string>
+): string {
+  if (!usedKeys.has(baseKey)) {
+    usedKeys.add(baseKey);
+    return baseKey;
+  }
+  let suffix = 2;
+  while (usedKeys.has(`${baseKey}#${suffix}`)) {
+    suffix++;
+  }
+  const candidate = `${baseKey}#${suffix}`;
+  usedKeys.add(candidate);
+  return candidate;
+}
+
 export async function listPayments(filters?: {
   date?: string;
   month?: string;
@@ -489,6 +506,9 @@ export interface SavePaymentInput {
   senderName?: string;
   transferDate?: string | null;
   catatan?: string;
+  sourceFileId?: string | null;
+  sourceFileName?: string;
+  sourceFileKey?: string;
   resi?: {
     key: string;
     filename: string;
@@ -543,7 +563,11 @@ export async function savePayment(input: SavePaymentInput): Promise<{
           ? 'sudah_upload'
           : input.removeResi
           ? 'belum_upload'
-          : normalizePaymentStatus(input.status, Boolean(nextResiKey));
+          : input.status !== undefined
+          ? normalizePaymentStatus(input.status, Boolean(nextResiKey))
+          : nextResiKey
+          ? 'sudah_upload'
+          : existing?.status ?? 'belum_upload';
 
         const nextSenderName = input.removeResi
           ? ''
@@ -556,6 +580,37 @@ export async function savePayment(input: SavePaymentInput): Promise<{
           ? input.transferDate || null
           : existing?.transferDate ?? null;
 
+        const nextCanvasserId = input.canvasserId ?? existing?.canvasserId ?? '';
+        const nextProductId = input.productId ?? existing?.productId ?? '';
+        const nextProductName = input.productName ?? existing?.productName ?? '';
+
+        let nextImportKey = existing?.importKey ?? null;
+        if (existing?.sourceFileId || existing?.importKey) {
+          const scope =
+            input.sourceFileKey?.trim().toLowerCase() ||
+            (existing?.sourceFileName
+              ? existing.sourceFileName.trim().toLowerCase()
+              : undefined);
+          const candidateBase = buildImportKey(
+            {
+              date: input.date,
+              canvasserId: nextCanvasserId,
+              canvasserName: input.canvasserName,
+              productId: nextProductId,
+              productName: nextProductName,
+            },
+            scope
+          );
+          const otherKeysRows = (await sql`
+            SELECT import_key
+            FROM public.payments
+            WHERE import_key IS NOT NULL
+              AND id <> ${input.id}::uuid
+          `) as Array<{ import_key: string }>;
+          const usedKeys = new Set(otherKeysRows.map((r) => r.import_key));
+          nextImportKey = allocateUniqueImportKey(candidateBase, usedKeys);
+        }
+
         const rows = (await sql`
           UPDATE public.payments
           SET
@@ -566,10 +621,10 @@ export async function savePayment(input: SavePaymentInput): Promise<{
                 ? normalizeSpv(input.spv)
                 : existing?.spv ?? ''
             },
-            canvasser_id = ${input.canvasserId ?? existing?.canvasserId ?? ''},
+            canvasser_id = ${nextCanvasserId},
             canvasser_name = ${input.canvasserName},
-            product_id = ${input.productId ?? existing?.productId ?? ''},
-            product_name = ${input.productName ?? existing?.productName ?? ''},
+            product_id = ${nextProductId},
+            product_name = ${nextProductName},
             total_product = ${Math.max(
               0,
               Math.round(input.totalProduct ?? existing?.totalProduct ?? 0)
@@ -580,6 +635,7 @@ export async function savePayment(input: SavePaymentInput): Promise<{
             sender_name = ${nextSenderName},
             transfer_date = ${nextTransferDate}::date,
             catatan = ${input.catatan ?? ''},
+            import_key = ${nextImportKey},
             resi_key = ${nextResiKey},
             resi_filename = ${nextResiFilename},
             resi_mime_type = ${nextResiMimeType},
@@ -614,18 +670,48 @@ export async function savePayment(input: SavePaymentInput): Promise<{
           };
         }
       } else {
+        const stamp = Date.now().toString(36).slice(-4).toUpperCase();
         const kode = `PAY-${input.date.replace(/-/g, '')}-${Math.floor(
           100 + Math.random() * 900
-        )}`;
+        )}-${stamp}`;
         const nextStatus: PaymentStatus = input.resi
           ? 'sudah_upload'
           : normalizePaymentStatus(input.status, false);
+
+        const cleanSourceFileId = input.sourceFileId?.trim() || null;
+        const cleanSourceFileName = (input.sourceFileName ?? '').trim();
+        let newImportKey: string | null = null;
+        if (cleanSourceFileId) {
+          const scope =
+            input.sourceFileKey?.trim().toLowerCase() ||
+            (cleanSourceFileName
+              ? cleanSourceFileName.toLowerCase()
+              : undefined);
+          const candidateBase = buildImportKey(
+            {
+              date: input.date,
+              canvasserId: input.canvasserId ?? '',
+              canvasserName: input.canvasserName,
+              productId: input.productId ?? '',
+              productName: input.productName ?? '',
+            },
+            scope
+          );
+          const existingKeysRows = (await sql`
+            SELECT import_key
+            FROM public.payments
+            WHERE import_key IS NOT NULL
+          `) as Array<{ import_key: string }>;
+          const usedKeys = new Set(existingKeysRows.map((r) => r.import_key));
+          newImportKey = allocateUniqueImportKey(candidateBase, usedKeys);
+        }
 
         const rows = (await sql`
           INSERT INTO public.payments (
             kode, row_no, tanggal, spv, canvasser_id, canvasser_name,
             product_id, product_name, total_product,
             metode, nominal, status, sender_name, transfer_date, catatan,
+            import_key, source_file_id, source_file_name,
             resi_key, resi_filename, resi_mime_type, resi_size, resi_storage,
             created_by, created_by_name
           )
@@ -645,6 +731,9 @@ export async function savePayment(input: SavePaymentInput): Promise<{
             ${input.senderName?.trim() ?? ''},
             ${input.transferDate || null}::date,
             ${input.catatan ?? ''},
+            ${newImportKey},
+            ${cleanSourceFileId}::uuid,
+            ${cleanSourceFileName},
             ${input.resi?.key ?? null},
             ${input.resi?.filename ?? null},
             ${input.resi?.mimeType ?? null},
@@ -695,7 +784,42 @@ export async function savePayment(input: SavePaymentInput): Promise<{
         ? 'sudah_upload'
         : input.removeResi
         ? 'belum_upload'
-        : normalizePaymentStatus(input.status, Boolean(nextResiKey));
+        : input.status !== undefined
+        ? normalizePaymentStatus(input.status, Boolean(nextResiKey))
+        : nextResiKey
+        ? 'sudah_upload'
+        : existing.status;
+
+      const nextCanvasserId = input.canvasserId ?? existing.canvasserId;
+      const nextProductId = input.productId ?? existing.productId;
+      const nextProductName = input.productName ?? existing.productName;
+
+      let nextImportKey = existing.importKey ?? null;
+      if (existing.sourceFileId || existing.importKey) {
+        const scope =
+          input.sourceFileKey?.trim().toLowerCase() ||
+          (existing.sourceFileName
+            ? existing.sourceFileName.trim().toLowerCase()
+            : undefined);
+        const usedKeys = new Set(
+          records
+            .filter((r) => r.id !== existing.id && r.importKey)
+            .map((r) => r.importKey as string)
+        );
+        nextImportKey = allocateUniqueImportKey(
+          buildImportKey(
+            {
+              date: input.date,
+              canvasserId: nextCanvasserId,
+              canvasserName: input.canvasserName,
+              productId: nextProductId,
+              productName: nextProductName,
+            },
+            scope
+          ),
+          usedKeys
+        );
+      }
 
       const updated: PaymentRecord = {
         ...existing,
@@ -703,10 +827,10 @@ export async function savePayment(input: SavePaymentInput): Promise<{
         date: input.date,
         spv:
           input.spv !== undefined ? normalizeSpv(input.spv) : existing.spv,
-        canvasserId: input.canvasserId ?? existing.canvasserId,
+        canvasserId: nextCanvasserId,
         canvasserName: input.canvasserName,
-        productId: input.productId ?? existing.productId,
-        productName: input.productName ?? existing.productName,
+        productId: nextProductId,
+        productName: nextProductName,
         totalProduct: Math.max(
           0,
           Math.round(input.totalProduct ?? existing.totalProduct)
@@ -725,6 +849,7 @@ export async function savePayment(input: SavePaymentInput): Promise<{
           ? input.transferDate || null
           : existing.transferDate,
         catatan: input.catatan ?? '',
+        importKey: nextImportKey,
         resiKey: nextResiKey,
         resiFilename: input.resi
           ? input.resi.filename
@@ -768,6 +893,31 @@ export async function savePayment(input: SavePaymentInput): Promise<{
     ? 'sudah_upload'
     : normalizePaymentStatus(input.status, false);
 
+  const cleanSourceFileId = input.sourceFileId?.trim() || null;
+  const cleanSourceFileName = (input.sourceFileName ?? '').trim();
+  let newImportKey: string | null = null;
+  if (cleanSourceFileId) {
+    const scope =
+      input.sourceFileKey?.trim().toLowerCase() ||
+      (cleanSourceFileName ? cleanSourceFileName.toLowerCase() : undefined);
+    const usedKeys = new Set(
+      records.filter((r) => r.importKey).map((r) => r.importKey as string)
+    );
+    newImportKey = allocateUniqueImportKey(
+      buildImportKey(
+        {
+          date: input.date,
+          canvasserId: input.canvasserId ?? '',
+          canvasserName: input.canvasserName,
+          productId: input.productId ?? '',
+          productName: input.productName ?? '',
+        },
+        scope
+      ),
+      usedKeys
+    );
+  }
+
   const newRecord: PaymentRecord = {
     id: crypto.randomUUID(),
     kode: `PAY-${input.date.replace(/-/g, '')}-${String(
@@ -787,9 +937,9 @@ export async function savePayment(input: SavePaymentInput): Promise<{
     senderName: input.senderName?.trim() ?? '',
     transferDate: input.transferDate || null,
     catatan: input.catatan ?? '',
-    importKey: null,
-    sourceFileId: null,
-    sourceFileName: '',
+    importKey: newImportKey,
+    sourceFileId: cleanSourceFileId,
+    sourceFileName: cleanSourceFileName,
     resiKey: input.resi?.key ?? null,
     resiFilename: input.resi?.filename ?? null,
     resiMimeType: input.resi?.mimeType ?? null,
@@ -1427,4 +1577,657 @@ export async function syncPaymentsFromExcel(
     removedCount,
     totalProcessed: prepared.length,
   };
+}
+
+export interface ExcelPaymentRowUpdate {
+  id: string;
+  rowNo?: number | null;
+  date: string;
+  spv?: string;
+  canvasserId?: string;
+  canvasserName: string;
+  productId?: string;
+  productName?: string;
+  totalProduct: number;
+  nominal: number;
+  metode?: string;
+  catatan?: string;
+}
+
+export interface ExcelPaymentRowCreate {
+  rowNo?: number | null;
+  date: string;
+  spv?: string;
+  canvasserId?: string;
+  canvasserName: string;
+  productId?: string;
+  productName?: string;
+  totalProduct: number;
+  nominal: number;
+  metode?: string;
+  catatan?: string;
+}
+
+export interface BatchEditExcelPaymentsInput {
+  fileId: string;
+  fileKey: string;
+  fileName: string;
+  updates: ExcelPaymentRowUpdate[];
+  creates: ExcelPaymentRowCreate[];
+  deleteIds: string[];
+  editedById?: string | null;
+  editedByName?: string;
+}
+
+export async function batchEditExcelFilePayments(
+  input: BatchEditExcelPaymentsInput
+): Promise<{
+  storage: 'neon' | 'local_file';
+  updatedCount: number;
+  createdCount: number;
+  deletedCount: number;
+  remainingCount: number;
+}> {
+  const fileId = input.fileId.trim();
+  const fileKey = input.fileKey.trim().toLowerCase();
+  const fileName = input.fileName.trim();
+  const deleteIdSet = new Set(
+    input.deleteIds.map((id) => id.trim()).filter(Boolean)
+  );
+
+  // Deduplicate updates by id and exclude any row marked for delete
+  const updateMap = new Map<string, ExcelPaymentRowUpdate>();
+  for (const row of input.updates) {
+    const cleanId = row.id.trim();
+    if (!cleanId || deleteIdSet.has(cleanId)) continue;
+    updateMap.set(cleanId, {
+      id: cleanId,
+      rowNo:
+        row.rowNo !== undefined && row.rowNo !== null && !Number.isNaN(Number(row.rowNo))
+          ? Math.max(1, Math.round(Number(row.rowNo)))
+          : null,
+      date: row.date.trim(),
+      spv: normalizeSpv(row.spv),
+      canvasserId: (row.canvasserId ?? '').trim(),
+      canvasserName: row.canvasserName.trim(),
+      productId: (row.productId ?? '').trim(),
+      productName: (row.productName ?? '').trim(),
+      totalProduct: Math.max(0, Math.round(Number(row.totalProduct) || 0)),
+      nominal: Math.max(0, Math.round(Number(row.nominal) || 0)),
+      metode: row.metode?.trim() || undefined,
+      catatan: (row.catatan ?? '').trim(),
+    });
+  }
+
+  const cleanCreates = input.creates
+    .filter((r) => r.canvasserName.trim().length > 0 && r.date.trim().length > 0)
+    .map((row) => ({
+      rowNo:
+        row.rowNo !== undefined && row.rowNo !== null && !Number.isNaN(Number(row.rowNo))
+          ? Math.max(1, Math.round(Number(row.rowNo)))
+          : null,
+      date: row.date.trim(),
+      spv: normalizeSpv(row.spv),
+      canvasserId: (row.canvasserId ?? '').trim(),
+      canvasserName: row.canvasserName.trim(),
+      productId: (row.productId ?? '').trim(),
+      productName: (row.productName ?? '').trim(),
+      totalProduct: Math.max(0, Math.round(Number(row.totalProduct) || 0)),
+      nominal: Math.max(0, Math.round(Number(row.nominal) || 0)),
+      metode: row.metode?.trim() || 'Transfer Bank',
+      catatan: (row.catatan ?? '').trim(),
+    }));
+
+  const sql = getNeonSql();
+
+  if (sql) {
+    try {
+      await ensurePaymentSchema();
+
+      const allKeyRows = (await sql`
+        SELECT id, source_file_id, import_key, resi_key, resi_storage, metode
+        FROM public.payments
+      `) as Array<{
+        id: string;
+        source_file_id: string | null;
+        import_key: string | null;
+        resi_key: string | null;
+        resi_storage: 's3' | 'local' | null;
+        metode: string | null;
+      }>;
+
+      const fileRowsById = new Map<
+        string,
+        {
+          id: string;
+          import_key: string | null;
+          resi_key: string | null;
+          resi_storage: 's3' | 'local' | null;
+          metode: string | null;
+        }
+      >();
+      for (const r of allKeyRows) {
+        if (r.source_file_id === fileId) {
+          fileRowsById.set(r.id, r);
+        }
+      }
+
+      const validDeletes = Array.from(deleteIdSet).filter((id) =>
+        fileRowsById.has(id)
+      );
+      const validUpdates = Array.from(updateMap.values()).filter((u) =>
+        fileRowsById.has(u.id)
+      );
+
+      // 1. Delete rows belonging to this file & clean up unreferenced receipts
+      let deletedCount = 0;
+      if (validDeletes.length > 0) {
+        const deletedTargets = validDeletes
+          .map((id) => fileRowsById.get(id))
+          .filter((r): r is NonNullable<typeof r> => Boolean(r));
+
+        await sql`
+          DELETE FROM public.payments
+          WHERE source_file_id = ${fileId}::uuid
+            AND id = ANY(${validDeletes}::uuid[])
+        `;
+        deletedCount = deletedTargets.length;
+
+        const checkedKeys = new Set<string>();
+        for (const target of deletedTargets) {
+          if (target.resi_key && !checkedKeys.has(target.resi_key)) {
+            checkedKeys.add(target.resi_key);
+            await deleteReceiptIfUnusedNeon(
+              target.resi_key,
+              target.resi_storage
+            );
+          }
+        }
+      }
+
+      // Build used import_key set from rows NOT deleted and NOT being updated
+      const updatingIdSet = new Set(validUpdates.map((u) => u.id));
+      const deletedIdSetActual = new Set(validDeletes);
+      const usedKeys = new Set<string>();
+      for (const r of allKeyRows) {
+        if (
+          r.import_key &&
+          !deletedIdSetActual.has(r.id) &&
+          !updatingIdSet.has(r.id)
+        ) {
+          usedKeys.add(r.import_key);
+        }
+      }
+
+      // 2. Batch update rows (resi_* & status & sender_name & transfer_date untouched!)
+      let updatedCount = 0;
+      if (validUpdates.length > 0) {
+        const updateIds = validUpdates.map((u) => u.id);
+        // Clear import_key temporarily on updated rows to avoid unique-key swap collisions
+        await sql`
+          UPDATE public.payments
+          SET import_key = NULL
+          WHERE source_file_id = ${fileId}::uuid
+            AND id = ANY(${updateIds}::uuid[])
+        `;
+
+        const preparedUpdates = validUpdates.map((u) => {
+          const prev = fileRowsById.get(u.id);
+          const importKey = allocateUniqueImportKey(
+            buildImportKey(
+              {
+                date: u.date,
+                canvasserId: u.canvasserId ?? '',
+                canvasserName: u.canvasserName,
+                productId: u.productId ?? '',
+                productName: u.productName ?? '',
+              },
+              fileKey || undefined
+            ),
+            usedKeys
+          );
+          return {
+            ...u,
+            metode: u.metode || prev?.metode || 'Transfer Bank',
+            importKey,
+          };
+        });
+
+        for (let i = 0; i < preparedUpdates.length; i += 200) {
+          const chunk = preparedUpdates.slice(i, i + 200);
+          const ids = chunk.map((c) => c.id);
+          const rowNos = chunk.map((c) => c.rowNo ?? null);
+          const dates = chunk.map((c) => c.date);
+          const spvs = chunk.map((c) => c.spv ?? '');
+          const canvIds = chunk.map((c) => c.canvasserId ?? '');
+          const canvNames = chunk.map((c) => c.canvasserName);
+          const prodIds = chunk.map((c) => c.productId ?? '');
+          const prodNames = chunk.map((c) => c.productName ?? '');
+          const totalProds = chunk.map((c) => c.totalProduct);
+          const nominals = chunk.map((c) => c.nominal);
+          const metodes = chunk.map((c) => c.metode);
+          const catatans = chunk.map((c) => c.catatan ?? '');
+          const importKeys = chunk.map((c) => c.importKey);
+
+          await sql`
+            UPDATE public.payments AS p
+            SET
+              row_no = t.row_no,
+              tanggal = t.tanggal::date,
+              spv = t.spv,
+              canvasser_id = t.canvasser_id,
+              canvasser_name = t.canvasser_name,
+              product_id = t.product_id,
+              product_name = t.product_name,
+              total_product = t.total_product,
+              nominal = t.nominal,
+              metode = t.metode,
+              catatan = t.catatan,
+              import_key = t.import_key,
+              updated_at = NOW()
+            FROM unnest(
+              ${ids}::uuid[],
+              ${rowNos}::int[],
+              ${dates}::text[],
+              ${spvs}::text[],
+              ${canvIds}::text[],
+              ${canvNames}::text[],
+              ${prodIds}::text[],
+              ${prodNames}::text[],
+              ${totalProds}::int[],
+              ${nominals}::bigint[],
+              ${metodes}::text[],
+              ${catatans}::text[],
+              ${importKeys}::text[]
+            ) AS t(
+              id, row_no, tanggal, spv, canvasser_id, canvasser_name,
+              product_id, product_name, total_product, nominal, metode,
+              catatan, import_key
+            )
+            WHERE p.id = t.id
+              AND p.source_file_id = ${fileId}::uuid
+          `;
+        }
+        updatedCount = preparedUpdates.length;
+      }
+
+      // 3. Batch insert newly added rows attached to this root file
+      let createdCount = 0;
+      if (cleanCreates.length > 0) {
+        const stamp = Date.now().toString(36).slice(-4).toUpperCase();
+        const randPrefix = crypto.randomBytes(2).toString('hex').toUpperCase();
+        const preparedCreates = cleanCreates.map((c, idx) => ({
+          ...c,
+          kode: `PAY-${c.date.replace(/-/g, '')}-${String(idx + 1).padStart(
+            3,
+            '0'
+          )}-${stamp}${randPrefix}`,
+          importKey: allocateUniqueImportKey(
+            buildImportKey(
+              {
+                date: c.date,
+                canvasserId: c.canvasserId,
+                canvasserName: c.canvasserName,
+                productId: c.productId,
+                productName: c.productName,
+              },
+              fileKey || undefined
+            ),
+            usedKeys
+          ),
+        }));
+
+        for (let i = 0; i < preparedCreates.length; i += 200) {
+          const chunk = preparedCreates.slice(i, i + 200);
+          const kodes = chunk.map((c) => c.kode);
+          const rowNos = chunk.map((c) => c.rowNo ?? null);
+          const dates = chunk.map((c) => c.date);
+          const spvs = chunk.map((c) => c.spv);
+          const canvIds = chunk.map((c) => c.canvasserId);
+          const canvNames = chunk.map((c) => c.canvasserName);
+          const prodIds = chunk.map((c) => c.productId);
+          const prodNames = chunk.map((c) => c.productName);
+          const totalProds = chunk.map((c) => c.totalProduct);
+          const metodes = chunk.map((c) => c.metode);
+          const nominals = chunk.map((c) => c.nominal);
+          const catatans = chunk.map((c) => c.catatan);
+          const importKeys = chunk.map((c) => c.importKey);
+
+          await sql`
+            INSERT INTO public.payments (
+              kode, row_no, tanggal, spv, canvasser_id, canvasser_name,
+              product_id, product_name, total_product,
+              metode, nominal, status, catatan, import_key,
+              source_file_id, source_file_name,
+              created_by, created_by_name, updated_at
+            )
+            SELECT
+              t.kode,
+              t.row_no,
+              t.tanggal::date,
+              t.spv,
+              t.canvasser_id,
+              t.canvasser_name,
+              t.product_id,
+              t.product_name,
+              t.total_product,
+              t.metode,
+              t.nominal,
+              'belum_upload',
+              t.catatan,
+              t.import_key,
+              ${fileId}::uuid,
+              ${fileName},
+              ${input.editedById ?? null},
+              ${input.editedByName || 'Admin'},
+              NOW()
+            FROM unnest(
+              ${kodes}::text[],
+              ${rowNos}::int[],
+              ${dates}::text[],
+              ${spvs}::text[],
+              ${canvIds}::text[],
+              ${canvNames}::text[],
+              ${prodIds}::text[],
+              ${prodNames}::text[],
+              ${totalProds}::int[],
+              ${metodes}::text[],
+              ${nominals}::bigint[],
+              ${catatans}::text[],
+              ${importKeys}::text[]
+            ) AS t(
+              kode, row_no, tanggal, spv, canvasser_id, canvasser_name,
+              product_id, product_name, total_product,
+              metode, nominal, catatan, import_key
+            )
+          `;
+        }
+        createdCount = preparedCreates.length;
+      }
+
+      const countRows = (await sql`
+        SELECT COUNT(*)::int AS cnt
+        FROM public.payments
+        WHERE source_file_id = ${fileId}::uuid
+      `) as Array<{ cnt: number }>;
+
+      return {
+        storage: 'neon',
+        updatedCount,
+        createdCount,
+        deletedCount,
+        remainingCount: countRows[0]?.cnt ?? 0,
+      };
+    } catch (err) {
+      console.error('[Neon batchEditExcelFilePayments fallback]', err);
+    }
+  }
+
+  // Fallback local JSON persistence
+  const existing = await readLocalPayments();
+  const nowIso = new Date().toISOString();
+
+  const toDelete = existing.filter(
+    (r) => r.sourceFileId === fileId && deleteIdSet.has(r.id)
+  );
+  const deletedIdSetActual = new Set(toDelete.map((r) => r.id));
+
+  const kept = existing.filter((r) => !deletedIdSetActual.has(r.id));
+
+  const usedKeys = new Set<string>();
+  for (const r of kept) {
+    if (
+      r.importKey &&
+      !(r.sourceFileId === fileId && updateMap.has(r.id))
+    ) {
+      usedKeys.add(r.importKey);
+    }
+  }
+
+  let updatedCount = 0;
+  const nextList = kept.map((r) => {
+    if (r.sourceFileId !== fileId) return r;
+    const upd = updateMap.get(r.id);
+    if (!upd) return r;
+    updatedCount++;
+    const importKey = allocateUniqueImportKey(
+      buildImportKey(
+        {
+          date: upd.date,
+          canvasserId: upd.canvasserId ?? '',
+          canvasserName: upd.canvasserName,
+          productId: upd.productId ?? '',
+          productName: upd.productName ?? '',
+        },
+        fileKey || undefined
+      ),
+      usedKeys
+    );
+    return {
+      ...r,
+      rowNo: upd.rowNo ?? null,
+      date: upd.date,
+      spv: upd.spv ?? '',
+      canvasserId: upd.canvasserId ?? '',
+      canvasserName: upd.canvasserName,
+      productId: upd.productId ?? '',
+      productName: upd.productName ?? '',
+      totalProduct: upd.totalProduct,
+      nominal: upd.nominal,
+      metode: upd.metode || r.metode || 'Transfer Bank',
+      catatan: upd.catatan ?? '',
+      importKey,
+      updatedAt: nowIso,
+    };
+  });
+
+  let createdCount = 0;
+  const stamp = Date.now().toString(36).slice(-4).toUpperCase();
+  for (let i = 0; i < cleanCreates.length; i++) {
+    const c = cleanCreates[i];
+    createdCount++;
+    const importKey = allocateUniqueImportKey(
+      buildImportKey(
+        {
+          date: c.date,
+          canvasserId: c.canvasserId,
+          canvasserName: c.canvasserName,
+          productId: c.productId,
+          productName: c.productName,
+        },
+        fileKey || undefined
+      ),
+      usedKeys
+    );
+    nextList.push({
+      id: crypto.randomUUID(),
+      kode: `PAY-${c.date.replace(/-/g, '')}-${String(i + 1).padStart(
+        3,
+        '0'
+      )}-${stamp}`,
+      rowNo: c.rowNo,
+      date: c.date,
+      spv: c.spv,
+      canvasserId: c.canvasserId,
+      canvasserName: c.canvasserName,
+      productId: c.productId,
+      productName: c.productName,
+      totalProduct: c.totalProduct,
+      metode: c.metode,
+      nominal: c.nominal,
+      status: 'belum_upload',
+      senderName: '',
+      transferDate: null,
+      catatan: c.catatan,
+      importKey,
+      sourceFileId: fileId,
+      sourceFileName: fileName,
+      resiKey: null,
+      resiFilename: null,
+      resiMimeType: null,
+      resiSize: null,
+      resiStorage: null,
+      createdByName: input.editedByName || 'Admin',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+  }
+
+  await writeLocalPayments(nextList);
+
+  const checkedKeys = new Set<string>();
+  for (const del of toDelete) {
+    if (del.resiKey && !checkedKeys.has(del.resiKey)) {
+      checkedKeys.add(del.resiKey);
+      await deleteReceiptIfUnusedLocal(nextList, del.resiKey, del.resiStorage);
+    }
+  }
+
+  const remainingCount = nextList.filter((r) => r.sourceFileId === fileId).length;
+  return {
+    storage: 'local_file',
+    updatedCount,
+    createdCount,
+    deletedCount: toDelete.length,
+    remainingCount,
+  };
+}
+
+export async function renamePaymentsSourceFile(input: {
+  sourceFileId: string;
+  oldFileKey: string;
+  newFileKey: string;
+  newFileName: string;
+}): Promise<number> {
+  const fileId = input.sourceFileId.trim();
+  const oldKey = input.oldFileKey.trim().toLowerCase();
+  const newKey = input.newFileKey.trim().toLowerCase();
+  const newName = input.newFileName.trim();
+  const keyChanged = oldKey !== newKey;
+
+  const sql = getNeonSql();
+  if (sql) {
+    try {
+      await ensurePaymentSchema();
+
+      const targetRows = (await sql`
+        SELECT id, tanggal, canvasser_id, canvasser_name, product_id, product_name, import_key
+        FROM public.payments
+        WHERE source_file_id = ${fileId}::uuid
+        ORDER BY COALESCE(row_no, 999999) ASC, created_at ASC
+      `) as Array<{
+        id: string;
+        tanggal: unknown;
+        canvasser_id: string | null;
+        canvasser_name: string | null;
+        product_id: string | null;
+        product_name: string | null;
+        import_key: string | null;
+      }>;
+
+      if (targetRows.length === 0) return 0;
+
+      if (!keyChanged) {
+        await sql`
+          UPDATE public.payments
+          SET source_file_name = ${newName}, updated_at = NOW()
+          WHERE source_file_id = ${fileId}::uuid
+        `;
+        return targetRows.length;
+      }
+
+      const otherKeyRows = (await sql`
+        SELECT import_key
+        FROM public.payments
+        WHERE import_key IS NOT NULL
+          AND (source_file_id IS NULL OR source_file_id <> ${fileId}::uuid)
+      `) as Array<{ import_key: string }>;
+      const usedKeys = new Set(otherKeyRows.map((r) => r.import_key));
+
+      // Clear import_key on target rows first to avoid unique-key swap collisions
+      await sql`
+        UPDATE public.payments
+        SET import_key = NULL
+        WHERE source_file_id = ${fileId}::uuid
+      `;
+
+      const prepared = targetRows.map((row) => {
+        const baseKey = buildImportKey(
+          {
+            date: normalizeDateString(row.tanggal),
+            canvasserId: row.canvasser_id ? String(row.canvasser_id) : '',
+            canvasserName: row.canvasser_name ? String(row.canvasser_name) : '',
+            productId: row.product_id ? String(row.product_id) : '',
+            productName: row.product_name ? String(row.product_name) : '',
+          },
+          newKey || undefined
+        );
+        const nextImportKey = allocateUniqueImportKey(baseKey, usedKeys);
+        return { id: row.id, importKey: nextImportKey };
+      });
+
+      for (let i = 0; i < prepared.length; i += 200) {
+        const chunk = prepared.slice(i, i + 200);
+        const ids = chunk.map((c) => c.id);
+        const keys = chunk.map((c) => c.importKey);
+
+        await sql`
+          UPDATE public.payments AS p
+          SET
+            source_file_name = ${newName},
+            import_key = t.import_key,
+            updated_at = NOW()
+          FROM unnest(${ids}::uuid[], ${keys}::text[]) AS t(id, import_key)
+          WHERE p.id = t.id
+            AND p.source_file_id = ${fileId}::uuid
+        `;
+      }
+
+      return prepared.length;
+    } catch (err) {
+      console.error('[Neon renamePaymentsSourceFile fallback]', err);
+    }
+  }
+
+  // Fallback local JSON persistence
+  const records = await readLocalPayments();
+  const usedKeys = new Set<string>();
+  for (const r of records) {
+    if (r.importKey && r.sourceFileId !== fileId) {
+      usedKeys.add(r.importKey);
+    }
+  }
+
+  let updatedCount = 0;
+  const nowIso = new Date().toISOString();
+  const nextRecords = records.map((r) => {
+    if (r.sourceFileId !== fileId) return r;
+    updatedCount++;
+    const nextImportKey = keyChanged
+      ? allocateUniqueImportKey(
+          buildImportKey(
+            {
+              date: r.date,
+              canvasserId: r.canvasserId,
+              canvasserName: r.canvasserName,
+              productId: r.productId,
+              productName: r.productName,
+            },
+            newKey || undefined
+          ),
+          usedKeys
+        )
+      : r.importKey ?? null;
+    return {
+      ...r,
+      sourceFileName: newName,
+      importKey: nextImportKey,
+      updatedAt: nowIso,
+    };
+  });
+
+  if (updatedCount > 0) {
+    await writeLocalPayments(nextRecords);
+  }
+  return updatedCount;
 }

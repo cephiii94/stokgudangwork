@@ -82,3 +82,108 @@ export function useDeleteStockOpname() {
     },
   });
 }
+
+export function useSaveGudangItem() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (payload: {
+      id?: string;
+      originalNama?: string;
+      nama: string;
+      provider: string;
+      jenis: string;
+      tipe: string;
+      stok: number;
+    }) => {
+      const res = await fetch('/api/admin/stock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json.error || 'Gagal menyimpan data stok gudang');
+      }
+      return json as { ok: boolean; created: boolean; message: string };
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['stock-dataset'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-sync-logs'] });
+    },
+  });
+}
+
+export function useDeleteGudangItem() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (payload: { id?: string; nama?: string }) => {
+      const params = new URLSearchParams();
+      if (payload.id) params.set('id', payload.id);
+      if (payload.nama) params.set('nama', payload.nama);
+      const res = await fetch(`/api/admin/stock?${params.toString()}`, {
+        method: 'DELETE',
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json.error || 'Gagal menghapus SKU stok gudang');
+      }
+      return json as { ok: boolean; nama: string; message: string };
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['stock-dataset'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-sync-logs'] });
+    },
+  });
+}
+
+export function useBatchEditCanvasserSn() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (payload: {
+      productId?: string;
+      productName: string;
+      provider?: string;
+      jenis?: string;
+      tipe?: string;
+      updates: Array<{
+        rowId?: string;
+        originalSn: string;
+        sn: string;
+        status: 'Alokasi' | 'Sell In' | 'Gudang';
+        canvasser: string;
+        alokasiAwal?: string | null;
+      }>;
+      creates: Array<{
+        sn: string;
+        status: 'Alokasi' | 'Sell In' | 'Gudang';
+        canvasser: string;
+        alokasiAwal?: string | null;
+      }>;
+      deletes: Array<{
+        rowId?: string;
+        sn: string;
+      }>;
+    }) => {
+      const res = await fetch('/api/admin/stock', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json.error || 'Gagal menyimpan perubahan SN Canvasser');
+      }
+      return json as {
+        ok: boolean;
+        updatedCount: number;
+        createdCount: number;
+        deletedCount: number;
+        message: string;
+      };
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['stock-dataset'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-sync-logs'] });
+    },
+  });
+}

@@ -25,11 +25,23 @@ import {
   FolderOpen,
   RefreshCw,
   UserCog,
+  Pencil,
+  Plus,
+  FilePenLine,
 } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { AppShell } from '@/components/app-shell';
 import { AdminUsersTab } from '@/components/admin-users-tab';
+import { ExcelPaymentsEditorModal } from '@/components/admin/excel-payments-editor-modal';
+import {
+  CanvasserSnEditorModal,
+  GudangItemEditModal,
+  OpnameEditModal,
+  PaymentRowEditModal,
+  RenameExcelFileModal,
+} from '@/components/admin/admin-row-edit-modals';
 import { PaymentExportActions } from '@/components/payment-export-actions';
+import { ActionMenu, type ActionMenuItem } from '@/components/ui/action-menu';
 import { PaginationBar } from '@/components/ui/pagination-bar';
 import { useConfirm, useToast } from '@/components/providers';
 import { usePagination } from '@/hooks/use-pagination';
@@ -40,18 +52,32 @@ import {
   useDeleteExcelFile,
 } from '@/hooks/use-auth-status';
 import { useDeletePayment, usePayments } from '@/hooks/use-payments';
-import { useStockDataset, useStockOpnames } from '@/hooks/use-stock';
+import {
+  useDeleteGudangItem,
+  useDeleteStockOpname,
+  useStockDataset,
+  useStockOpnames,
+} from '@/hooks/use-stock';
 import {
   downloadExcelTemplate,
   downloadPaymentExcelTemplate,
   exportAllDataToExcel,
   exportCanvasserToExcel,
+  exportExcelRootFile,
   exportGudangToExcel,
   exportOpnameToExcel,
   parseExcelOrCsvFile,
 } from '@/lib/excel';
 import { cn, formatNumber, formatRupiah } from '@/lib/utils';
-import type { SyncMode, SyncPayload } from '@/types/stock';
+import type {
+  CanvasserProductGroup,
+  ExcelUploadFile,
+  GudangItem,
+  PaymentRecord,
+  StockOpnameRecord,
+  SyncMode,
+  SyncPayload,
+} from '@/types/stock';
 
 type AdminTab =
   | 'all'
@@ -61,6 +87,25 @@ type AdminTab =
   | 'opname'
   | 'logs'
   | 'users';
+
+interface AdminPaymentRecapGroup {
+  groupKey: string;
+  date: string;
+  spv: string;
+  canvasserId: string;
+  canvasserName: string;
+  sourceFileId: string | null;
+  sourceFileName: string;
+  records: PaymentRecord[];
+  totalNominal: number;
+  uploadedCount: number;
+  status: 'sudah_upload' | 'belum_upload';
+  isPartialUpload: boolean;
+  primaryResiRecord: PaymentRecord | null;
+  senderName: string;
+  transferDate: string | null;
+  firstRowNo: number | null;
+}
 
 const TAB_CONFIG: Array<{
   id: AdminTab;
@@ -145,6 +190,8 @@ export default function AdminDataPage() {
   } = useAdminSyncLogs(Boolean(isAdmin));
   const deletePaymentMutation = useDeletePayment();
   const deleteExcelFileMutation = useDeleteExcelFile();
+  const deleteGudangMutation = useDeleteGudangItem();
+  const deleteOpnameMutation = useDeleteStockOpname();
 
   const [activeTab, setActiveTab] = useState<AdminTab>('logs');
   const [searchQuery, setSearchQuery] = useState('');
@@ -153,6 +200,24 @@ export default function AdminDataPage() {
   const [paymentStatusFilter, setPaymentStatusFilter] = useState<
     'All' | 'belum_upload' | 'sudah_upload'
   >('All');
+
+  // Direct row & Excel file editor modals state
+  const [editingExcelFile, setEditingExcelFile] =
+    useState<ExcelUploadFile | null>(null);
+  const [renamingExcelFile, setRenamingExcelFile] =
+    useState<ExcelUploadFile | null>(null);
+  const [paymentModalOpen, setPaymentModalOpen] = useState(false);
+  const [editingPaymentRow, setEditingPaymentRow] =
+    useState<PaymentRecord | null>(null);
+  const [gudangModalOpen, setGudangModalOpen] = useState(false);
+  const [editingGudangItem, setEditingGudangItem] = useState<GudangItem | null>(
+    null
+  );
+  const [editingCanvasserGroup, setEditingCanvasserGroup] =
+    useState<CanvasserProductGroup | null>(null);
+  const [editingOpname, setEditingOpname] = useState<StockOpnameRecord | null>(
+    null
+  );
 
   // Upload staging state
   const [stagedPayload, setStagedPayload] = useState<SyncPayload | null>(null);
@@ -194,6 +259,234 @@ export default function AdminDataPage() {
     () => excelFiles.find((f) => f.id === selectedFileId) ?? null,
     [excelFiles, selectedFileId]
   );
+
+  const editingExcelFilePayments = useMemo(() => {
+    if (!editingExcelFile) return [];
+    return payments.filter((p) => p.sourceFileId === editingExcelFile.id);
+  }, [editingExcelFile, payments]);
+
+  const resolvePrimaryTabForFile = (file: ExcelUploadFile): AdminTab => {
+    if (
+      file.paymentsCount > 0 ||
+      /payment/i.test(file.detectedSheets) ||
+      payments.some((p) => p.sourceFileId === file.id)
+    ) {
+      return 'payment';
+    }
+    if (file.gudangCount > 0) return 'gudang';
+    if (file.canvasserItemsCount > 0) return 'canvasser';
+    if (file.opnameCount > 0) return 'opname';
+    return 'payment';
+  };
+
+  const handleViewExcelFileContent = (file: ExcelUploadFile) => {
+    const target = resolvePrimaryTabForFile(file);
+    if (target === 'payment') {
+      setSelectedFileId(file.id);
+    }
+    setActiveTab(target);
+  };
+
+  const handleEditExcelFileContent = (file: ExcelUploadFile) => {
+    const target = resolvePrimaryTabForFile(file);
+    if (target === 'payment') {
+      setEditingExcelFile(file);
+      return;
+    }
+    setActiveTab(target);
+    const tabLabel =
+      target === 'gudang'
+        ? 'Stok Gudang'
+        : target === 'canvasser'
+        ? 'SN Canvasser'
+        : 'Rekap SO';
+    showToast(
+      `Dialihkan ke tab ${tabLabel}. Klik ikon Edit pada baris yang ingin diubah.`,
+      'info'
+    );
+  };
+
+  const handleDownloadExcelRootFile = (file: ExcelUploadFile) => {
+    try {
+      const res = exportExcelRootFile({
+        file,
+        payments,
+        gudang: gudangSummary,
+        canvasserProducts,
+        opnames,
+      });
+      showToast(
+        `File "${res.exportedFileName}" berhasil diunduh (${res.totalRows} baris • siap edit & upload ulang untuk rewrite).`,
+        'success'
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Gagal mengekspor file Excel.',
+        'error'
+      );
+    }
+  };
+
+  const buildExcelFileMenuItems = (file: ExcelUploadFile): ActionMenuItem[] => [
+    {
+      id: 'edit',
+      label: 'Edit Isi',
+      icon: <Pencil className="h-3.5 w-3.5" />,
+      variant: 'primary',
+      onClick: () => handleEditExcelFileContent(file),
+    },
+    {
+      id: 'view',
+      label: 'Lihat Isi',
+      icon: <Eye className="h-3.5 w-3.5" />,
+      onClick: () => handleViewExcelFileContent(file),
+    },
+    {
+      id: 'download',
+      label: 'Download Excel',
+      icon: <Download className="h-3.5 w-3.5" />,
+      variant: 'success',
+      onClick: () => handleDownloadExcelRootFile(file),
+    },
+    {
+      id: 'rename',
+      label: 'Rename File',
+      icon: <FilePenLine className="h-3.5 w-3.5" />,
+      onClick: () => setRenamingExcelFile(file),
+    },
+    {
+      id: 'delete',
+      label: 'Hapus File',
+      icon: <Trash2 className="h-3.5 w-3.5" />,
+      variant: 'danger',
+      dividerBefore: true,
+      disabled: deleteExcelFileMutation.isPending,
+      onClick: () =>
+        void handleDeleteExcelFile(file.id, file.fileName, file.paymentsCount),
+    },
+  ];
+
+  const buildPaymentRecapMenuItems = (
+    group: AdminPaymentRecapGroup
+  ): ActionMenuItem[] => {
+    const items: ActionMenuItem[] = [];
+    if (group.primaryResiRecord?.resiKey) {
+      const resiId = group.primaryResiRecord.id;
+      items.push({
+        id: 'view-resi',
+        label: 'Lihat Bukti Resi',
+        icon: <Eye className="h-3.5 w-3.5" />,
+        variant: 'success',
+        onClick: () => {
+          window.open(
+            `/api/payments/resi/${encodeURIComponent(resiId)}`,
+            '_blank',
+            'noopener,noreferrer'
+          );
+        },
+      });
+    }
+
+    if (group.records.length === 1) {
+      const single = group.records[0];
+      items.push({
+        id: 'edit',
+        label: 'Edit Data',
+        icon: <Pencil className="h-3.5 w-3.5" />,
+        variant: 'primary',
+        onClick: () => {
+          setEditingPaymentRow(single);
+          setPaymentModalOpen(true);
+        },
+      });
+    } else if (group.sourceFileId) {
+      const matchedFile = excelFiles.find((f) => f.id === group.sourceFileId);
+      if (matchedFile) {
+        items.push({
+          id: 'edit-file',
+          label: 'Edit Isi File Excel',
+          icon: <Pencil className="h-3.5 w-3.5" />,
+          variant: 'primary',
+          onClick: () => setEditingExcelFile(matchedFile),
+        });
+      }
+    }
+
+    items.push({
+      id: 'delete',
+      label:
+        group.records.length > 1
+          ? `Hapus (${group.records.length} Baris)`
+          : 'Hapus Data',
+      icon: <Trash2 className="h-3.5 w-3.5" />,
+      variant: 'danger',
+      dividerBefore: items.length > 0,
+      onClick: () => {
+        if (group.records.length === 1) {
+          const single = group.records[0];
+          void handleDeletePaymentRow(
+            single.id,
+            `${single.canvasserName} (${single.date})`
+          );
+        } else {
+          void handleDeletePaymentGroup(group);
+        }
+      },
+    });
+
+    return items;
+  };
+
+  const buildGudangMenuItems = (g: GudangItem): ActionMenuItem[] => [
+    {
+      id: 'edit',
+      label: 'Edit SKU',
+      icon: <Pencil className="h-3.5 w-3.5" />,
+      variant: 'primary',
+      onClick: () => {
+        setEditingGudangItem(g);
+        setGudangModalOpen(true);
+      },
+    },
+    {
+      id: 'delete',
+      label: 'Hapus SKU',
+      icon: <Trash2 className="h-3.5 w-3.5" />,
+      variant: 'danger',
+      dividerBefore: true,
+      onClick: () => void handleDeleteGudangRow(g),
+    },
+  ];
+
+  const buildCanvasserMenuItems = (
+    c: CanvasserProductGroup
+  ): ActionMenuItem[] => [
+    {
+      id: 'edit-sn',
+      label: 'Edit Daftar SN',
+      icon: <Pencil className="h-3.5 w-3.5" />,
+      variant: 'primary',
+      onClick: () => setEditingCanvasserGroup(c),
+    },
+  ];
+
+  const buildOpnameMenuItems = (rec: StockOpnameRecord): ActionMenuItem[] => [
+    {
+      id: 'edit',
+      label: 'Edit Dokumen SO',
+      icon: <Pencil className="h-3.5 w-3.5" />,
+      variant: 'primary',
+      onClick: () => setEditingOpname(rec),
+    },
+    {
+      id: 'delete',
+      label: 'Hapus SO',
+      icon: <Trash2 className="h-3.5 w-3.5" />,
+      variant: 'danger',
+      dividerBefore: true,
+      onClick: () => void handleDeleteOpnameRow(rec),
+    },
+  ];
 
   const kpi = useMemo(() => {
     const totalPaymentRp = payments.reduce((sum, r) => sum + r.nominal, 0);
@@ -245,19 +538,13 @@ export default function AdminDataPage() {
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [payments, canvasserProducts]);
 
-  const filteredPayments = useMemo(() => {
+  const filteredPaymentRecaps = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return payments.filter((p) => {
+    const baseRecords = payments.filter((p) => {
       if (selectedFileId !== 'All' && p.sourceFileId !== selectedFileId) {
         return false;
       }
       if (paymentSpvFilter !== 'All' && p.spv !== paymentSpvFilter) {
-        return false;
-      }
-      if (
-        paymentStatusFilter !== 'All' &&
-        p.status !== paymentStatusFilter
-      ) {
         return false;
       }
       if (!q) return true;
@@ -266,12 +553,89 @@ export default function AdminDataPage() {
         (p.sourceFileName ?? '').toLowerCase().includes(q) ||
         p.canvasserName.toLowerCase().includes(q) ||
         p.canvasserId.toLowerCase().includes(q) ||
-        p.productName.toLowerCase().includes(q) ||
-        p.productId.toLowerCase().includes(q) ||
+        p.senderName.toLowerCase().includes(q) ||
         p.kode.toLowerCase().includes(q) ||
         p.date.includes(q)
       );
     });
+
+    const map = new Map<string, AdminPaymentRecapGroup>();
+    for (const rec of baseRecords) {
+      const canvPart = (rec.canvasserId || rec.canvasserName)
+        .trim()
+        .toLowerCase();
+      const key = `${rec.date}::${canvPart}`;
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, {
+          groupKey: key,
+          date: rec.date,
+          spv: rec.spv || '',
+          canvasserId: rec.canvasserId || '',
+          canvasserName: rec.canvasserName,
+          sourceFileId: rec.sourceFileId ?? null,
+          sourceFileName: rec.sourceFileName ?? '',
+          records: [rec],
+          totalNominal: rec.nominal,
+          uploadedCount: rec.status === 'sudah_upload' ? 1 : 0,
+          status: rec.status === 'sudah_upload' ? 'sudah_upload' : 'belum_upload',
+          isPartialUpload: false,
+          primaryResiRecord: rec.resiKey ? rec : null,
+          senderName: rec.senderName || '',
+          transferDate: rec.transferDate ?? null,
+          firstRowNo: rec.rowNo ?? null,
+        });
+      } else {
+        existing.records.push(rec);
+        existing.totalNominal += rec.nominal;
+        if (rec.status === 'sudah_upload') existing.uploadedCount++;
+        if (!existing.spv && rec.spv) existing.spv = rec.spv;
+        if (!existing.canvasserId && rec.canvasserId) {
+          existing.canvasserId = rec.canvasserId;
+        }
+        if (!existing.primaryResiRecord && rec.resiKey) {
+          existing.primaryResiRecord = rec;
+        }
+        if (!existing.senderName && rec.senderName) {
+          existing.senderName = rec.senderName;
+        }
+        if (!existing.transferDate && rec.transferDate) {
+          existing.transferDate = rec.transferDate;
+        }
+        if (
+          rec.rowNo !== null &&
+          rec.rowNo !== undefined &&
+          (existing.firstRowNo === null || rec.rowNo < existing.firstRowNo)
+        ) {
+          existing.firstRowNo = rec.rowNo;
+        }
+      }
+    }
+
+    const groups = Array.from(map.values()).map((g) => {
+      const allUploaded =
+        g.records.length > 0 && g.uploadedCount === g.records.length;
+      const isPartial =
+        g.uploadedCount > 0 && g.uploadedCount < g.records.length;
+      return {
+        ...g,
+        status: allUploaded
+          ? ('sudah_upload' as const)
+          : ('belum_upload' as const),
+        isPartialUpload: isPartial,
+      };
+    });
+
+    groups.sort((a, b) => {
+      if (a.date !== b.date) return b.date.localeCompare(a.date);
+      const noA = a.firstRowNo ?? 999999;
+      const noB = b.firstRowNo ?? 999999;
+      if (noA !== noB) return noA - noB;
+      return a.canvasserName.localeCompare(b.canvasserName);
+    });
+
+    if (paymentStatusFilter === 'All') return groups;
+    return groups.filter((g) => g.status === paymentStatusFilter);
   }, [
     payments,
     searchQuery,
@@ -279,6 +643,22 @@ export default function AdminDataPage() {
     paymentSpvFilter,
     paymentStatusFilter,
   ]);
+
+  const filteredPayments = useMemo(
+    () => filteredPaymentRecaps.flatMap((g) => g.records),
+    [filteredPaymentRecaps]
+  );
+
+  const paymentRecapStats = useMemo(() => {
+    const uploaded = filteredPaymentRecaps.filter(
+      (g) => g.status === 'sudah_upload'
+    ).length;
+    return {
+      total: filteredPaymentRecaps.length,
+      uploaded,
+      notUploaded: filteredPaymentRecaps.length - uploaded,
+    };
+  }, [filteredPaymentRecaps]);
 
   const filteredGudang = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -330,7 +710,7 @@ export default function AdminDataPage() {
   const syncLogsPagination = usePagination(filteredSyncLogs, {
     resetKey: logSearchQuery,
   });
-  const paymentsPagination = usePagination(filteredPayments, {
+  const paymentsPagination = usePagination(filteredPaymentRecaps, {
     resetKey: `${searchQuery}|${selectedFileId}|${paymentSpvFilter}|${paymentStatusFilter}`,
   });
   const gudangPagination = usePagination(filteredGudang, {
@@ -463,6 +843,34 @@ export default function AdminDataPage() {
     }
   };
 
+  const handleDeletePaymentGroup = async (group: AdminPaymentRecapGroup) => {
+    const ok = await confirm({
+      title: 'Hapus Rekap Payment Tanggal Ini?',
+      description: `Seluruh ${group.records.length} baris payment milik "${group.canvasserName}" pada tanggal ${group.date} (total ${formatRupiah(group.totalNominal)}) akan dihapus permanen.`,
+      details:
+        'Jika transaksi ini sudah memiliki bukti resi, file resi terkait juga akan ikut dibersihkan.',
+      confirmLabel: 'Ya, Hapus Semua',
+      cancelLabel: 'Batal',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    try {
+      await Promise.all(
+        group.records.map((r) => deletePaymentMutation.mutateAsync(r.id))
+      );
+      await queryClient.invalidateQueries({ queryKey: ['admin-excel-files'] });
+      showToast(
+        `Rekap payment ${group.canvasserName} (${group.date}) dihapus.`,
+        'success'
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Gagal menghapus data payment.',
+        'error'
+      );
+    }
+  };
+
   const handleDeleteExcelFile = async (
     id: string,
     fileName: string,
@@ -487,6 +895,51 @@ export default function AdminDataPage() {
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : 'Gagal menghapus file Excel.',
+        'error'
+      );
+    }
+  };
+
+  const handleDeleteGudangRow = async (item: GudangItem) => {
+    const ok = await confirm({
+      title: 'Hapus SKU Stok Gudang?',
+      description: `SKU "${item.nama}" (stok: ${formatNumber(item.stok)}) akan dihapus dari daftar Stok Gudang.`,
+      details:
+        'Jika produk ini masih memiliki data SN di Canvasser, data SN Canvasser tetap aman dan tidak ikut terhapus.',
+      confirmLabel: 'Ya, Hapus',
+      cancelLabel: 'Batal',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    try {
+      const res = await deleteGudangMutation.mutateAsync({
+        id: item.id,
+        nama: item.nama,
+      });
+      showToast(res.message || `SKU "${item.nama}" dihapus.`, 'success');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Gagal menghapus SKU stok gudang.',
+        'error'
+      );
+    }
+  };
+
+  const handleDeleteOpnameRow = async (rec: StockOpnameRecord) => {
+    const ok = await confirm({
+      title: 'Hapus Dokumen Stock Opname?',
+      description: `Dokumen "${rec.kode}" (${rec.location} • ${rec.date}) beserta ${rec.items.length} item di dalamnya akan dihapus permanen.`,
+      confirmLabel: 'Ya, Hapus',
+      cancelLabel: 'Batal',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    try {
+      await deleteOpnameMutation.mutateAsync(rec.id);
+      showToast(`Dokumen SO ${rec.kode} berhasil dihapus.`, 'success');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Gagal menghapus dokumen SO.',
         'error'
       );
     }
@@ -1022,7 +1475,11 @@ export default function AdminDataPage() {
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Cari SPV, Canvasser ID, Nama, Product ID, Produk..."
+              placeholder={
+                activeTab === 'payment'
+                  ? 'Cari SPV, Canvasser ID, Nama Canvasser, Pengirim, Tanggal...'
+                  : 'Cari SPV, Canvasser ID, Nama, Produk, Lokasi...'
+              }
               className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] py-2.5 pl-9 pr-3 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)] md:py-2"
             />
           </div>
@@ -1092,15 +1549,43 @@ export default function AdminDataPage() {
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-color)] px-5 py-3.5">
             <div>
               <h3 className="text-sm font-bold text-[var(--text-primary)]">
-                Sumber Data Detail: Payment &amp; Resi ({filteredPayments.length})
+                Rekap Bukti Payment Canvasser ({paymentRecapStats.total})
               </h3>
               <p className="text-[11px] text-[var(--text-secondary)]">
                 {selectedFileRecord
-                  ? `Menampilkan data khusus dari file "${selectedFileRecord.fileName}"`
-                  : 'Data di sini langsung tersinkron ke halaman Payment & Upload Resi'}
+                  ? `File "${selectedFileRecord.fileName}" • `
+                  : ''}
+                <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                  {paymentRecapStats.uploaded} Sudah Upload
+                </span>{' '}
+                •{' '}
+                <span className="font-semibold text-amber-600 dark:text-amber-400">
+                  {paymentRecapStats.notUploaded} Belum Upload
+                </span>
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              {selectedFileRecord && (
+                <button
+                  type="button"
+                  onClick={() => setEditingExcelFile(selectedFileRecord)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-700"
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                  <span>Edit Massal File</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingPaymentRow(null);
+                  setPaymentModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--brand-primary)]"
+              >
+                <Plus className="h-3.5 w-3.5 text-emerald-600" />
+                <span>Tambah Baris</span>
+              </button>
               <PaymentExportActions
                 records={filteredPayments}
                 compact
@@ -1144,85 +1629,70 @@ export default function AdminDataPage() {
             </div>
           </div>
 
-          {/* Mobile Card List: Payment Detail */}
+          {/* Mobile Card List: Rekap Bukti Payment Canvasser */}
           <div className="divide-y divide-[var(--border-color)] md:hidden">
             {paymentLoading ? (
               <p className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
-                Memuat sumber data payment...
+                Memuat rekap bukti payment...
               </p>
-            ) : filteredPayments.length === 0 ? (
+            ) : filteredPaymentRecaps.length === 0 ? (
               <p className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
                 Belum ada data payment. Upload file Excel di tab File Excel Root.
               </p>
             ) : (
-              paymentsPagination.paginatedItems.map((rec, idx) => (
-                <div key={rec.id} className="space-y-2 p-3.5 text-xs">
+              paymentsPagination.paginatedItems.map((group, idx) => (
+                <div key={group.groupKey} className="space-y-2 p-3.5 text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-[11px]">
                       <span className="rounded-md bg-[var(--bg-page)] px-2 py-0.5 font-mono font-bold text-[var(--text-secondary)]">
-                        #{rec.rowNo ?? paymentsPagination.startIndex + idx + 1}
+                        #{paymentsPagination.startIndex + idx + 1}
                       </span>
                       <span className="font-mono text-[var(--text-muted)]">
-                        {rec.date}
+                        {group.date}
                       </span>
                     </div>
-                    {rec.status === 'sudah_upload' ? (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">
-                        <CheckCircle2 className="h-3 w-3" />
-                        Sudah Upload
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
-                        <Clock className="h-3 w-3" />
-                        Belum Upload
-                      </span>
-                    )}
+                    <div className="flex items-center gap-1">
+                      {group.status === 'sudah_upload' ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">
+                          <CheckCircle2 className="h-3 w-3" />
+                          Sudah Upload
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
+                          <Clock className="h-3 w-3" />
+                          {group.isPartialUpload
+                            ? `Sebagian (${group.uploadedCount}/${group.records.length})`
+                            : 'Belum Upload'}
+                        </span>
+                      )}
+                      <ActionMenu
+                        ariaLabel={`Aksi rekap ${group.canvasserName}`}
+                        items={buildPaymentRecapMenuItems(group)}
+                      />
+                    </div>
                   </div>
 
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <p className="font-bold text-[var(--text-primary)]">
-                        {rec.canvasserName}
+                        {group.canvasserName}
                       </p>
                       <p className="font-mono text-[10px] text-[var(--brand-primary)]">
-                        {rec.canvasserId || '-'}
-                        {rec.spv ? ` • SPV: ${rec.spv}` : ''}
+                        {group.canvasserId || '-'}
+                        {group.spv ? ` • SPV: ${group.spv}` : ''}
                       </p>
                     </div>
                     <p className="shrink-0 text-sm font-extrabold text-[var(--text-primary)]">
-                      {formatRupiah(rec.nominal)}
+                      {formatRupiah(group.totalNominal)}
                     </p>
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 rounded-xl bg-[var(--bg-page)] px-3 py-2">
-                    <div className="min-w-0">
-                      <p className="truncate font-medium text-[var(--text-primary)]">
-                        {rec.productName || '-'}
-                      </p>
-                      <p className="font-mono text-[10px] text-[var(--text-muted)]">
-                        ID: {rec.productId || '-'} • Qty:{' '}
-                        <strong>{formatNumber(rec.totalProduct)}</strong>
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleDeletePaymentRow(
-                          rec.id,
-                          `${rec.canvasserName} (${rec.productName || rec.kode})`
-                        )
-                      }
-                      className="shrink-0 rounded-lg border border-rose-200 bg-rose-50/70 p-2 text-rose-600 dark:border-rose-900 dark:bg-rose-950/40"
-                      title="Hapus baris"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-
-                  {(rec.senderName || rec.transferDate) && (
+                  {(group.senderName || group.transferDate) && (
                     <p className="text-[10px] text-emerald-700 dark:text-emerald-300">
-                      Pengirim: <strong>{rec.senderName || '-'}</strong>
-                      {rec.transferDate ? ` • Tgl TF: ${rec.transferDate}` : ''}
+                      Pengirim: <strong>{group.senderName || '-'}</strong>
+                      {group.transferDate
+                        ? ` • Tgl TF: ${group.transferDate}`
+                        : ''}
                     </p>
                   )}
                 </div>
@@ -1230,21 +1700,18 @@ export default function AdminDataPage() {
             )}
           </div>
 
-          {/* Desktop Table: Payment Detail */}
+          {/* Desktop Table: Rekap Bukti Payment Canvasser */}
           <div className="hidden overflow-x-auto md:block">
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-[var(--border-color)] bg-[var(--bg-page)]/60 text-[11px] uppercase text-[var(--text-secondary)]">
-                  <th className="px-4 py-2.5">Nomor</th>
+                  <th className="px-4 py-2.5">No</th>
                   <th className="px-3 py-2.5">Last Update</th>
                   <th className="px-3 py-2.5">SPV</th>
                   <th className="px-3 py-2.5">Canvasser ID</th>
                   <th className="px-3 py-2.5">Canvasser Name</th>
-                  <th className="px-3 py-2.5">Product ID</th>
-                  <th className="px-3 py-2.5">Product Name</th>
-                  <th className="px-3 py-2.5 text-right">Total Product</th>
                   <th className="px-3 py-2.5 text-right">Total Payment</th>
-                  <th className="px-3 py-2.5">Status Resi</th>
+                  <th className="px-3 py-2.5">Status Bukti Payment</th>
                   <th className="px-4 py-2.5 text-right">Aksi</th>
                 </tr>
               </thead>
@@ -1252,67 +1719,58 @@ export default function AdminDataPage() {
                 {paymentLoading ? (
                   <tr>
                     <td
-                      colSpan={11}
+                      colSpan={8}
                       className="px-4 py-8 text-center text-[var(--text-muted)]"
                     >
-                      Memuat sumber data payment...
+                      Memuat rekap bukti payment...
                     </td>
                   </tr>
-                ) : filteredPayments.length === 0 ? (
+                ) : filteredPaymentRecaps.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={11}
+                      colSpan={8}
                       className="px-4 py-8 text-center text-[var(--text-muted)]"
                     >
-                      Belum ada data payment. Upload file Excel Payment di atas
-                      untuk mengisi otomatis.
+                      Belum ada data payment. Upload file Excel Payment di tab
+                      File Excel Root untuk mengisi otomatis.
                     </td>
                   </tr>
                 ) : (
-                  paymentsPagination.paginatedItems.map((rec, idx) => (
+                  paymentsPagination.paginatedItems.map((group, idx) => (
                     <tr
-                      key={rec.id}
+                      key={group.groupKey}
                       className="transition hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
                     >
                       <td className="px-4 py-2.5 text-[var(--text-muted)]">
-                        {rec.rowNo ?? paymentsPagination.startIndex + idx + 1}
+                        {paymentsPagination.startIndex + idx + 1}
                       </td>
-                      <td className="px-3 py-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
-                        {rec.date}
+                      <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                        {group.date}
                       </td>
                       <td className="px-3 py-2.5 font-medium text-[var(--text-secondary)]">
-                        {rec.spv || '-'}
+                        {group.spv || '-'}
                       </td>
-                      <td className="px-3 py-2.5 font-mono text-[11px] font-semibold text-[var(--brand-primary)]">
-                        {rec.canvasserId || '-'}
+                      <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] font-semibold text-[var(--brand-primary)]">
+                        {group.canvasserId || '-'}
                       </td>
                       <td className="px-3 py-2.5 font-medium text-[var(--text-primary)]">
-                        {rec.canvasserName}
+                        {group.canvasserName}
                       </td>
-                      <td className="px-3 py-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
-                        {rec.productId || '-'}
-                      </td>
-                      <td className="px-3 py-2.5 text-[var(--text-primary)]">
-                        {rec.productName || '-'}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-semibold">
-                        {formatNumber(rec.totalProduct)}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-semibold text-[var(--text-primary)]">
-                        {formatRupiah(rec.nominal)}
+                      <td className="whitespace-nowrap px-3 py-2.5 text-right font-semibold text-[var(--text-primary)]">
+                        {formatRupiah(group.totalNominal)}
                       </td>
                       <td className="px-3 py-2.5">
-                        {rec.status === 'sudah_upload' ? (
+                        {group.status === 'sudah_upload' ? (
                           <div>
                             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">
                               <CheckCircle2 className="h-3 w-3" />
                               Sudah Upload
                             </span>
-                            {(rec.senderName || rec.transferDate) && (
-                              <p className="mt-0.5 max-w-[160px] truncate text-[10px] text-[var(--text-muted)]">
-                                {rec.senderName || '-'}
-                                {rec.transferDate
-                                  ? ` • ${rec.transferDate}`
+                            {(group.senderName || group.transferDate) && (
+                              <p className="mt-0.5 max-w-[180px] truncate text-[10px] text-[var(--text-muted)]">
+                                {group.senderName || '-'}
+                                {group.transferDate
+                                  ? ` • ${group.transferDate}`
                                   : ''}
                               </p>
                             )}
@@ -1320,24 +1778,19 @@ export default function AdminDataPage() {
                         ) : (
                           <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
                             <Clock className="h-3 w-3" />
-                            Belum Upload
+                            {group.isPartialUpload
+                              ? `Sebagian (${group.uploadedCount}/${group.records.length})`
+                              : 'Belum Upload'}
                           </span>
                         )}
                       </td>
                       <td className="px-4 py-2.5 text-right">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleDeletePaymentRow(
-                              rec.id,
-                              `${rec.canvasserName} (${rec.productName || rec.kode})`
-                            )
-                          }
-                          className="rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950"
-                          title="Hapus baris"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                        <div className="flex justify-end">
+                          <ActionMenu
+                            ariaLabel={`Aksi rekap ${group.canvasserName}`}
+                            items={buildPaymentRecapMenuItems(group)}
+                          />
+                        </div>
                       </td>
                     </tr>
                   ))
@@ -1373,7 +1826,18 @@ export default function AdminDataPage() {
                 Update otomatis ke Home, Dashboard, dan acuan Stok Sistem di Rekap SO
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingGudangItem(null);
+                  setGudangModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Tambah SKU</span>
+              </button>
               <button
                 type="button"
                 onClick={() => exportGudangToExcel(filteredGudang)}
@@ -1417,13 +1881,19 @@ export default function AdminDataPage() {
                       {g.jenis || '-'} • {g.tipe || '-'}
                     </p>
                   </div>
-                  <div className="shrink-0 rounded-xl bg-[var(--bg-page)] px-3 py-1.5 text-right">
-                    <p className="text-sm font-bold text-[var(--brand-primary)]">
-                      {formatNumber(g.stok)}
-                    </p>
-                    <p className="text-[9px] uppercase text-[var(--text-muted)]">
-                      Stok
-                    </p>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="rounded-xl bg-[var(--bg-page)] px-3 py-1.5 text-right">
+                      <p className="text-sm font-bold text-[var(--brand-primary)]">
+                        {formatNumber(g.stok)}
+                      </p>
+                      <p className="text-[9px] uppercase text-[var(--text-muted)]">
+                        Stok
+                      </p>
+                    </div>
+                    <ActionMenu
+                      ariaLabel={`Aksi SKU ${g.nama}`}
+                      items={buildGudangMenuItems(g)}
+                    />
                   </div>
                 </div>
               ))
@@ -1440,14 +1910,15 @@ export default function AdminDataPage() {
                   <th className="px-3 py-2.5">Provider</th>
                   <th className="px-3 py-2.5">Jenis</th>
                   <th className="px-3 py-2.5">Tipe</th>
-                  <th className="px-4 py-2.5 text-right">Stok</th>
+                  <th className="px-3 py-2.5 text-right">Stok</th>
+                  <th className="px-4 py-2.5 text-right">Aksi</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-color)]">
                 {stockLoading ? (
                   <tr>
                     <td
-                      colSpan={6}
+                      colSpan={7}
                       className="px-4 py-8 text-center text-[var(--text-muted)]"
                     >
                       Memuat stok gudang...
@@ -1456,7 +1927,7 @@ export default function AdminDataPage() {
                 ) : filteredGudang.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={6}
+                      colSpan={7}
                       className="px-4 py-8 text-center text-[var(--text-muted)]"
                     >
                       Belum ada data stok gudang.
@@ -1483,8 +1954,16 @@ export default function AdminDataPage() {
                       <td className="px-3 py-2.5 text-[var(--text-secondary)]">
                         {g.tipe || '-'}
                       </td>
-                      <td className="px-4 py-2.5 text-right font-bold text-[var(--brand-primary)]">
+                      <td className="px-3 py-2.5 text-right font-bold text-[var(--brand-primary)]">
                         {formatNumber(g.stok)}
+                      </td>
+                      <td className="px-4 py-2.5 text-right">
+                        <div className="flex justify-end">
+                          <ActionMenu
+                            ariaLabel={`Aksi SKU ${g.nama}`}
+                            items={buildGudangMenuItems(g)}
+                          />
+                        </div>
                       </td>
                     </tr>
                   ))
@@ -1566,9 +2045,15 @@ export default function AdminDataPage() {
                           {c.nama}
                         </p>
                       </div>
-                      <span className="shrink-0 rounded-full bg-[var(--bg-page)] px-2 py-0.5 text-[10px] font-semibold uppercase text-[var(--text-secondary)]">
-                        {c.provider || '-'}
-                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <span className="rounded-full bg-[var(--bg-page)] px-2 py-0.5 text-[10px] font-semibold uppercase text-[var(--text-secondary)]">
+                          {c.provider || '-'}
+                        </span>
+                        <ActionMenu
+                          ariaLabel={`Aksi SN ${c.canvasser} ${c.nama}`}
+                          items={buildCanvasserMenuItems(c)}
+                        />
+                      </div>
                     </div>
                     <div className="grid grid-cols-3 gap-2 rounded-xl bg-[var(--bg-page)] p-2 text-center">
                       <div>
@@ -1612,14 +2097,15 @@ export default function AdminDataPage() {
                   <th className="px-3 py-2.5">Provider</th>
                   <th className="px-3 py-2.5 text-right">Alokasi</th>
                   <th className="px-3 py-2.5 text-right">Sell In</th>
-                  <th className="px-4 py-2.5 text-right">Total SN</th>
+                  <th className="px-3 py-2.5 text-right">Total SN</th>
+                  <th className="px-4 py-2.5 text-right">Aksi</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-color)]">
                 {stockLoading ? (
                   <tr>
                     <td
-                      colSpan={6}
+                      colSpan={7}
                       className="px-4 py-8 text-center text-[var(--text-muted)]"
                     >
                       Memuat data canvasser...
@@ -1628,7 +2114,7 @@ export default function AdminDataPage() {
                 ) : filteredCanvasser.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={6}
+                      colSpan={7}
                       className="px-4 py-8 text-center text-[var(--text-muted)]"
                     >
                       Belum ada data SN canvasser.
@@ -1667,8 +2153,16 @@ export default function AdminDataPage() {
                         <td className="px-3 py-2.5 text-right font-semibold text-emerald-600">
                           {formatNumber(sellIn)}
                         </td>
-                        <td className="px-4 py-2.5 text-right font-bold">
+                        <td className="px-3 py-2.5 text-right font-bold">
                           {formatNumber(c.items.length)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right">
+                          <div className="flex justify-end">
+                            <ActionMenu
+                              ariaLabel={`Aksi SN ${c.canvasser} ${c.nama}`}
+                              items={buildCanvasserMenuItems(c)}
+                            />
+                          </div>
                         </td>
                       </tr>
                     );
@@ -1749,16 +2243,22 @@ export default function AdminDataPage() {
                           {rec.location} • {rec.date}
                         </p>
                       </div>
-                      <span
-                        className={cn(
-                          'inline-flex rounded-full px-2.5 py-0.5 text-[10px] font-semibold',
-                          rec.status === 'valid'
-                            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
-                            : 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
-                        )}
-                      >
-                        {rec.status === 'valid' ? 'Valid' : 'Perlu Cek'}
-                      </span>
+                      <div className="flex items-center gap-1">
+                        <span
+                          className={cn(
+                            'inline-flex rounded-full px-2.5 py-0.5 text-[10px] font-semibold',
+                            rec.status === 'valid'
+                              ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+                              : 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+                          )}
+                        >
+                          {rec.status === 'valid' ? 'Valid' : 'Perlu Cek'}
+                        </span>
+                        <ActionMenu
+                          ariaLabel={`Aksi SO ${rec.kode}`}
+                          items={buildOpnameMenuItems(rec)}
+                        />
+                      </div>
                     </div>
                     <div className="grid grid-cols-3 gap-2 rounded-xl bg-[var(--bg-page)] p-2 text-center">
                       <div>
@@ -1799,14 +2299,15 @@ export default function AdminDataPage() {
                   <th className="px-3 py-2.5 text-right">Item</th>
                   <th className="px-3 py-2.5 text-right">Sistem</th>
                   <th className="px-3 py-2.5 text-right">Fisik</th>
-                  <th className="px-4 py-2.5">Status</th>
+                  <th className="px-3 py-2.5">Status</th>
+                  <th className="px-4 py-2.5 text-right">Aksi</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-color)]">
                 {opnameLoading ? (
                   <tr>
                     <td
-                      colSpan={7}
+                      colSpan={8}
                       className="px-4 py-8 text-center text-[var(--text-muted)]"
                     >
                       Memuat rekap SO...
@@ -1815,7 +2316,7 @@ export default function AdminDataPage() {
                 ) : filteredOpnames.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={7}
+                      colSpan={8}
                       className="px-4 py-8 text-center text-[var(--text-muted)]"
                     >
                       Belum ada dokumen Stock Opname.
@@ -1848,7 +2349,7 @@ export default function AdminDataPage() {
                         <td className="px-3 py-2.5 text-right font-semibold">
                           {formatNumber(phys)}
                         </td>
-                        <td className="px-4 py-2.5">
+                        <td className="px-3 py-2.5">
                           <span
                             className={cn(
                               'inline-flex rounded-full px-2.5 py-0.5 text-[10px] font-semibold',
@@ -1859,6 +2360,14 @@ export default function AdminDataPage() {
                           >
                             {rec.status === 'valid' ? 'Valid' : 'Perlu Cek'}
                           </span>
+                        </td>
+                        <td className="px-4 py-2.5 text-right">
+                          <div className="flex justify-end">
+                            <ActionMenu
+                              ariaLabel={`Aksi SO ${rec.kode}`}
+                              items={buildOpnameMenuItems(rec)}
+                            />
+                          </div>
                         </td>
                       </tr>
                     );
@@ -1894,7 +2403,7 @@ export default function AdminDataPage() {
                   Root File Excel Aktif ({excelFiles.length})
                 </h3>
                 <p className="text-[11px] text-[var(--text-secondary)]">
-                  Upload ulang dengan nama file yang sama akan menimpa (rewrite) data file tersebut. Menghapus file akan langsung menghapus semua data payment di dalamnya.
+                  Klik ikon titik tiga (<strong>⋮</strong>) pada setiap file untuk Edit Isi, Lihat Isi, Download Excel (siap rewrite), Rename, atau Hapus File.
                 </p>
               </div>
             </div>
@@ -1928,6 +2437,10 @@ export default function AdminDataPage() {
                           {formatBytes(file.fileSize)}
                         </p>
                       </div>
+                      <ActionMenu
+                        ariaLabel={`Menu aksi ${file.fileName}`}
+                        items={buildExcelFileMenuItems(file)}
+                      />
                     </div>
 
                     <div className="grid grid-cols-3 gap-2 rounded-xl bg-[var(--bg-page)] p-2.5 text-center">
@@ -1955,35 +2468,6 @@ export default function AdminDataPage() {
                           {file.uploadedResiCount ?? 0}/{file.paymentsCount}
                         </p>
                       </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedFileId(file.id);
-                          setActiveTab('payment');
-                        }}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] py-2.5 text-xs font-semibold text-[var(--text-primary)]"
-                      >
-                        <Eye className="h-3.5 w-3.5 text-[var(--brand-primary)]" />
-                        <span>Lihat Isi</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={deleteExcelFileMutation.isPending}
-                        onClick={() =>
-                          handleDeleteExcelFile(
-                            file.id,
-                            file.fileName,
-                            file.paymentsCount
-                          )
-                        }
-                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50/70 py-2.5 text-xs font-semibold text-rose-700 disabled:opacity-50 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        <span>Hapus File</span>
-                      </button>
                     </div>
                   </div>
                 ))
@@ -2048,9 +2532,31 @@ export default function AdminDataPage() {
                           {new Date(file.updatedAt).toLocaleString('id-ID')}
                         </td>
                         <td className="px-3 py-3">
-                          <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300">
-                            {file.paymentsCount} Baris Payment
-                          </span>
+                          <div className="flex flex-wrap gap-1">
+                            {(file.paymentsCount > 0 ||
+                              (file.gudangCount === 0 &&
+                                file.canvasserItemsCount === 0 &&
+                                file.opnameCount === 0)) && (
+                              <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300">
+                                {file.paymentsCount} Baris Payment
+                              </span>
+                            )}
+                            {file.gudangCount > 0 && (
+                              <span className="rounded-full bg-blue-100 px-2.5 py-0.5 text-[10px] font-semibold text-blue-700 dark:bg-blue-900/40 dark:text-blue-300">
+                                {file.gudangCount} SKU Gudang
+                              </span>
+                            )}
+                            {file.canvasserItemsCount > 0 && (
+                              <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">
+                                {file.canvasserItemsCount} SN
+                              </span>
+                            )}
+                            {file.opnameCount > 0 && (
+                              <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
+                                {file.opnameCount} Item SO
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="px-3 py-3 text-right font-bold text-[var(--text-primary)]">
                           {formatRupiah(file.totalPaymentNominal ?? 0)}
@@ -2069,33 +2575,11 @@ export default function AdminDataPage() {
                           </span>
                         </td>
                         <td className="px-4 py-3 text-right">
-                          <div className="flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSelectedFileId(file.id);
-                                setActiveTab('payment');
-                              }}
-                              className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--brand-primary)]"
-                            >
-                              <Eye className="h-3.5 w-3.5" />
-                              <span>Lihat Isi</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={deleteExcelFileMutation.isPending}
-                              onClick={() =>
-                                handleDeleteExcelFile(
-                                  file.id,
-                                  file.fileName,
-                                  file.paymentsCount
-                                )
-                              }
-                              className="inline-flex items-center gap-1 rounded-xl border border-rose-200 bg-rose-50/70 px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 transition hover:bg-rose-600 hover:text-white disabled:opacity-50 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                              <span>Hapus File</span>
-                            </button>
+                          <div className="flex justify-end">
+                            <ActionMenu
+                              ariaLabel={`Menu aksi ${file.fileName}`}
+                              items={buildExcelFileMenuItems(file)}
+                            />
                           </div>
                         </td>
                       </tr>
@@ -2159,6 +2643,10 @@ export default function AdminDataPage() {
                             'rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase',
                             log.syncMode === 'delete'
                               ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300'
+                              : log.syncMode === 'edit'
+                              ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300'
+                              : log.syncMode === 'rename'
+                              ? 'bg-sky-100 text-sky-700 dark:bg-sky-900/40 dark:text-sky-300'
                               : log.syncMode === 'rewrite' ||
                                 log.syncMode === 'replace'
                               ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
@@ -2234,6 +2722,10 @@ export default function AdminDataPage() {
                               'inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase',
                               log.syncMode === 'delete'
                                 ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300'
+                                : log.syncMode === 'edit'
+                                ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300'
+                                : log.syncMode === 'rename'
+                                ? 'bg-sky-100 text-sky-700 dark:bg-sky-900/40 dark:text-sky-300'
                                 : log.syncMode === 'rewrite' ||
                                   log.syncMode === 'replace'
                                 ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
@@ -2291,6 +2783,60 @@ export default function AdminDataPage() {
           canvasserOptions={canvasserOptions}
         />
       )}
+
+      {/* ============================================================
+          MODALS: DIRECT EDIT EXCEL FILE & ROWS
+         ============================================================ */}
+      <ExcelPaymentsEditorModal
+        open={Boolean(editingExcelFile)}
+        onClose={() => setEditingExcelFile(null)}
+        file={editingExcelFile}
+        records={editingExcelFilePayments}
+        spvOptions={spvOptions}
+        canvasserOptions={canvasserOptions}
+        onDownloadFile={handleDownloadExcelRootFile}
+      />
+
+      <RenameExcelFileModal
+        open={Boolean(renamingExcelFile)}
+        onClose={() => setRenamingExcelFile(null)}
+        file={renamingExcelFile}
+        existingFiles={excelFiles}
+      />
+
+      <PaymentRowEditModal
+        open={paymentModalOpen}
+        onClose={() => {
+          setPaymentModalOpen(false);
+          setEditingPaymentRow(null);
+        }}
+        record={editingPaymentRow}
+        defaultFile={selectedFileRecord}
+        spvOptions={spvOptions}
+        canvasserOptions={canvasserOptions}
+      />
+
+      <GudangItemEditModal
+        open={gudangModalOpen}
+        onClose={() => {
+          setGudangModalOpen(false);
+          setEditingGudangItem(null);
+        }}
+        item={editingGudangItem}
+      />
+
+      <CanvasserSnEditorModal
+        open={Boolean(editingCanvasserGroup)}
+        onClose={() => setEditingCanvasserGroup(null)}
+        group={editingCanvasserGroup}
+        canvasserOptions={canvasserOptions}
+      />
+
+      <OpnameEditModal
+        open={Boolean(editingOpname)}
+        onClose={() => setEditingOpname(null)}
+        record={editingOpname}
+      />
     </AppShell>
   );
 }

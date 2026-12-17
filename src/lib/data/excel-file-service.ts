@@ -6,6 +6,7 @@ import { getNeonSql } from '@/lib/db/neon';
 import {
   deletePaymentsBySourceFile,
   listPayments,
+  renamePaymentsSourceFile,
 } from '@/lib/data/payment-service';
 
 const LOCAL_FILES_PATH = path.join(
@@ -214,6 +215,121 @@ export async function upsertExcelUploadRoot(input: {
   return { file: created, isRewrite: false };
 }
 
+export async function getExcelUploadFileById(
+  id: string
+): Promise<ExcelUploadFile | null> {
+  const cleanId = id.trim();
+  if (!cleanId) return null;
+
+  const sql = getNeonSql();
+  if (sql) {
+    try {
+      await ensureExcelUploadsSchema();
+      await sql`
+        ALTER TABLE public.payments
+          ADD COLUMN IF NOT EXISTS source_file_id UUID REFERENCES public.excel_uploads(id) ON DELETE CASCADE,
+          ADD COLUMN IF NOT EXISTS source_file_name TEXT DEFAULT ''
+      `;
+
+      const rows = (await sql`
+        SELECT
+          e.*,
+          COUNT(p.id)::int AS live_payments_count,
+          COUNT(p.id) FILTER (WHERE p.status = 'sudah_upload')::int AS uploaded_resi_count,
+          COALESCE(SUM(p.nominal), 0)::bigint AS total_payment_nominal
+        FROM public.excel_uploads e
+        LEFT JOIN public.payments p ON p.source_file_id = e.id
+        WHERE e.id = ${cleanId}::uuid
+        GROUP BY e.id
+        LIMIT 1
+      `) as Array<Record<string, unknown>>;
+
+      return rows[0] ? mapRowToExcelFile(rows[0]) : null;
+    } catch (err) {
+      console.error('[Neon getExcelUploadFileById fallback]', err);
+    }
+  }
+
+  const [files, paymentRes] = await Promise.all([
+    readLocalExcelFiles(),
+    listPayments({}),
+  ]);
+  const target = files.find((f) => f.id === cleanId);
+  if (!target) return null;
+
+  const childPayments = paymentRes.records.filter(
+    (p) => p.sourceFileId === target.id
+  );
+  return {
+    ...target,
+    paymentsCount: childPayments.length,
+    uploadedResiCount: childPayments.filter((p) => p.status === 'sudah_upload')
+      .length,
+    totalPaymentNominal: childPayments.reduce((sum, p) => sum + p.nominal, 0),
+  };
+}
+
+export async function touchExcelUploadStats(
+  id: string,
+  options?: { paymentsCount?: number; updatedBy?: string }
+): Promise<ExcelUploadFile | null> {
+  const cleanId = id.trim();
+  if (!cleanId) return null;
+
+  const sql = getNeonSql();
+  if (sql) {
+    try {
+      await ensureExcelUploadsSchema();
+      const liveCounts = (await sql`
+        SELECT COUNT(*)::int AS cnt
+        FROM public.payments
+        WHERE source_file_id = ${cleanId}::uuid
+      `) as Array<{ cnt: number }>;
+      const nextCount =
+        options?.paymentsCount !== undefined
+          ? Math.max(0, Math.round(options.paymentsCount))
+          : liveCounts[0]?.cnt ?? 0;
+
+      await sql`
+        UPDATE public.excel_uploads
+        SET
+          payments_count = ${nextCount},
+          uploaded_by = COALESCE(NULLIF(${options?.updatedBy ?? ''}, ''), uploaded_by),
+          updated_at = NOW()
+        WHERE id = ${cleanId}::uuid
+      `;
+
+      return getExcelUploadFileById(cleanId);
+    } catch (err) {
+      console.error('[Neon touchExcelUploadStats fallback]', err);
+    }
+  }
+
+  const files = await readLocalExcelFiles();
+  const idx = files.findIndex((f) => f.id === cleanId);
+  if (idx === -1) return null;
+
+  const paymentRes = await listPayments({});
+  const childPayments = paymentRes.records.filter(
+    (p) => p.sourceFileId === cleanId
+  );
+
+  files[idx] = {
+    ...files[idx],
+    paymentsCount: options?.paymentsCount ?? childPayments.length,
+    uploadedBy: options?.updatedBy || files[idx].uploadedBy,
+    updatedAt: new Date().toISOString(),
+  };
+  await writeLocalExcelFiles(files);
+  return {
+    ...files[idx],
+    paymentsCount: childPayments.length,
+    uploadedResiCount: childPayments.filter((p) => p.status === 'sudah_upload')
+      .length,
+    totalPaymentNominal: childPayments.reduce((sum, p) => sum + p.nominal, 0),
+  };
+}
+
 export async function listExcelUploadFiles(): Promise<ExcelUploadFile[]> {
   const sql = getNeonSql();
   if (sql) {
@@ -267,6 +383,161 @@ export async function listExcelUploadFiles(): Promise<ExcelUploadFile[]> {
       };
     })
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+export async function renameExcelUploadFile(input: {
+  id: string;
+  newFileName: string;
+  updatedBy?: string;
+}): Promise<{
+  renamed: boolean;
+  conflict?: boolean;
+  previousFileName: string;
+  file: ExcelUploadFile | null;
+  updatedPayments: number;
+  storage: 'neon' | 'local_file';
+}> {
+  const cleanId = input.id.trim();
+  const cleanName = input.newFileName.trim();
+  const newKey = normalizeFileKey(cleanName);
+  const updatedBy = input.updatedBy?.trim() || 'Admin';
+
+  if (!cleanId || !cleanName) {
+    throw new Error('ID dan nama file baru wajib diisi.');
+  }
+  if (/[\\/:*?"<>|]/.test(cleanName)) {
+    throw new Error(
+      'Nama file tidak boleh mengandung karakter khusus (\\ / : * ? " < > |).'
+    );
+  }
+  if (cleanName.length > 180) {
+    throw new Error('Nama file maksimal 180 karakter.');
+  }
+
+  const sql = getNeonSql();
+  if (sql) {
+    try {
+      await ensureExcelUploadsSchema();
+
+      const currentRows = (await sql`
+        SELECT id, file_key, file_name
+        FROM public.excel_uploads
+        WHERE id = ${cleanId}::uuid
+        LIMIT 1
+      `) as Array<{ id: string; file_key: string; file_name: string }>;
+
+      const current = currentRows[0];
+      if (!current) {
+        return {
+          renamed: false,
+          previousFileName: '',
+          file: null,
+          updatedPayments: 0,
+          storage: 'neon',
+        };
+      }
+
+      const conflictRows = (await sql`
+        SELECT id, file_name
+        FROM public.excel_uploads
+        WHERE file_key = ${newKey}
+          AND id <> ${cleanId}::uuid
+        LIMIT 1
+      `) as Array<{ id: string; file_name: string }>;
+
+      if (conflictRows[0]) {
+        return {
+          renamed: false,
+          conflict: true,
+          previousFileName: current.file_name,
+          file: null,
+          updatedPayments: 0,
+          storage: 'neon',
+        };
+      }
+
+      await sql`
+        UPDATE public.excel_uploads
+        SET
+          file_key = ${newKey},
+          file_name = ${cleanName},
+          uploaded_by = ${updatedBy},
+          updated_at = NOW()
+        WHERE id = ${cleanId}::uuid
+      `;
+
+      const updatedPayments = await renamePaymentsSourceFile({
+        sourceFileId: cleanId,
+        oldFileKey: current.file_key,
+        newFileKey: newKey,
+        newFileName: cleanName,
+      });
+
+      const updatedFile = await getExcelUploadFileById(cleanId);
+      return {
+        renamed: true,
+        previousFileName: current.file_name,
+        file: updatedFile,
+        updatedPayments,
+        storage: 'neon',
+      };
+    } catch (err) {
+      console.error('[Neon renameExcelUploadFile fallback]', err);
+    }
+  }
+
+  // Fallback lokal
+  const files = await readLocalExcelFiles();
+  const idx = files.findIndex((f) => f.id === cleanId);
+  if (idx === -1) {
+    return {
+      renamed: false,
+      previousFileName: '',
+      file: null,
+      updatedPayments: 0,
+      storage: 'local_file',
+    };
+  }
+
+  const conflict = files.find((f) => f.fileKey === newKey && f.id !== cleanId);
+  if (conflict) {
+    return {
+      renamed: false,
+      conflict: true,
+      previousFileName: files[idx].fileName,
+      file: null,
+      updatedPayments: 0,
+      storage: 'local_file',
+    };
+  }
+
+  const previousFileName = files[idx].fileName;
+  const previousFileKey = files[idx].fileKey;
+
+  files[idx] = {
+    ...files[idx],
+    fileKey: newKey,
+    fileName: cleanName,
+    uploadedBy: updatedBy,
+    updatedAt: new Date().toISOString(),
+  };
+  await writeLocalExcelFiles(files);
+
+  const updatedPayments = await renamePaymentsSourceFile({
+    sourceFileId: cleanId,
+    oldFileKey: previousFileKey,
+    newFileKey: newKey,
+    newFileName: cleanName,
+  });
+
+  const updatedFile = await getExcelUploadFileById(cleanId);
+  return {
+    renamed: true,
+    previousFileName,
+    file: updatedFile ?? files[idx],
+    updatedPayments,
+    storage: 'local_file',
+  };
 }
 
 export async function deleteExcelUploadFile(id: string): Promise<{

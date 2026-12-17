@@ -2,6 +2,7 @@ import * as XLSX from 'xlsx';
 import type {
   CanvasserProductGroup,
   DetectedExcelCategory,
+  ExcelUploadFile,
   GudangItem,
   PaymentRecord,
   StockOpnameRecord,
@@ -224,6 +225,8 @@ export interface PaymentExcelExportOptions {
   failedResiKeys?: Set<string>;
   /** Suffix opsional pada nama file hasil export (misal: "2026-12" atau "SPV_A") */
   filenameSuffix?: string;
+  /** Jika true, kolom kosong diekspor sebagai string kosong (bukan "-") agar aman untuk edit & upload ulang (rewrite) */
+  preserveEmptyForReimport?: boolean;
 }
 
 function sanitizeExportSlug(raw: string | undefined): string {
@@ -244,10 +247,13 @@ function buildPaymentWorksheet(
   const localMap = options?.localReceiptPathByResiKey;
   const failedKeys = options?.failedResiKeys;
   const includeLocalCol = Boolean(localMap);
+  const emptyVal = options?.preserveEmptyForReimport ? '' : '-';
 
   const rows = records.map((r, idx) => {
     const hasResi = Boolean(r.resiKey);
-    const onlineUrl = hasResi ? buildPaymentReceiptOnlineUrl(r.id, origin) : '-';
+    const onlineUrl = hasResi
+      ? buildPaymentReceiptOnlineUrl(r.id, origin)
+      : emptyVal;
     const localPath = hasResi && r.resiKey ? localMap?.[r.resiKey] : undefined;
     const isFailedLocal = Boolean(
       hasResi && r.resiKey && failedKeys?.has(r.resiKey)
@@ -256,17 +262,19 @@ function buildPaymentWorksheet(
     const baseRow: Record<string, string | number> = {
       No: r.rowNo ?? idx + 1,
       'Last Update': formatIsoToDmy(r.date),
-      SPV: r.spv || '-',
-      'Canvasser ID': r.canvasserId || '-',
+      SPV: r.spv || emptyVal,
+      'Canvasser ID': r.canvasserId || emptyVal,
       'Canvasser Name': r.canvasserName,
-      'Product ID': r.productId || '-',
-      'Product Name': r.productName || '-',
+      'Product ID': r.productId || emptyVal,
+      'Product Name': r.productName || emptyVal,
       'Total Product': r.totalProduct,
       'Total Payment': r.nominal,
       'Status Resi': r.status === 'sudah_upload' ? 'Sudah Upload' : 'Belum Upload',
-      'Nama Pengirim': r.senderName || '-',
-      'Tanggal Transfer': r.transferDate ? formatIsoToDmy(r.transferDate) : '-',
-      'File Resi': r.resiFilename || '-',
+      'Nama Pengirim': r.senderName || emptyVal,
+      'Tanggal Transfer': r.transferDate
+        ? formatIsoToDmy(r.transferDate)
+        : emptyVal,
+      'File Resi': r.resiFilename || emptyVal,
     };
 
     if (includeLocalCol) {
@@ -557,6 +565,170 @@ export function exportAllDataToExcel(data: {
     wb,
     `master-data-ppu-${new Date().toISOString().slice(0, 10)}.xlsx`
   );
+}
+
+/**
+ * Export 1 file Excel Root menggunakan nama file aslinya agar praktis diedit di Excel
+ * lalu di-upload ulang (otomatis memicu Mode REWRITE dengan bukti resi tetap aman).
+ */
+export function exportExcelRootFile(params: {
+  file: ExcelUploadFile;
+  payments: PaymentRecord[];
+  gudang: GudangItem[];
+  canvasserProducts: CanvasserProductGroup[];
+  opnames: StockOpnameRecord[];
+  appOrigin?: string;
+}): { exportedFileName: string; sheets: string[]; totalRows: number } {
+  const { file } = params;
+  const origin = resolveAppOrigin(params.appOrigin);
+  const wb = XLSX.utils.book_new();
+  const sheets: string[] = [];
+  let totalRows = 0;
+
+  const filePayments = params.payments
+    .filter((p) => p.sourceFileId === file.id)
+    .sort((a, b) => {
+      const noA = a.rowNo ?? 999999;
+      const noB = b.rowNo ?? 999999;
+      if (noA !== noB) return noA - noB;
+      return a.date.localeCompare(b.date);
+    });
+
+  const includePayments =
+    filePayments.length > 0 ||
+    file.paymentsCount > 0 ||
+    /payment/i.test(file.detectedSheets);
+
+  if (includePayments) {
+    const paymentWs =
+      filePayments.length > 0
+        ? buildPaymentWorksheet(filePayments, {
+            appOrigin: origin,
+            preserveEmptyForReimport: true,
+          })
+        : XLSX.utils.json_to_sheet([
+            {
+              No: 1,
+              'Last Update': formatIsoToDmy(
+                new Date().toISOString().slice(0, 10)
+              ),
+              SPV: '',
+              'Canvasser ID': '',
+              'Canvasser Name': '',
+              'Product ID': '',
+              'Product Name': '',
+              'Total Product': 0,
+              'Total Payment': 0,
+              Catatan: '',
+            },
+          ]);
+    XLSX.utils.book_append_sheet(wb, paymentWs, 'Payment');
+    sheets.push('Payment');
+    totalRows += filePayments.length;
+  }
+
+  if (file.gudangCount > 0 && params.gudang.length > 0) {
+    const gudangRows = params.gudang.map((g, idx) => ({
+      No: idx + 1,
+      nama: g.nama,
+      provider: g.provider,
+      jenis: g.jenis,
+      tipe: g.tipe,
+      stok: g.stok,
+    }));
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet(gudangRows),
+      'Gudang'
+    );
+    sheets.push('Gudang');
+    totalRows += gudangRows.length;
+  }
+
+  if (file.canvasserItemsCount > 0 && params.canvasserProducts.length > 0) {
+    const canvasserRows = params.canvasserProducts.flatMap((group) =>
+      group.items.map((sn) => ({
+        canvasser: group.canvasser,
+        nama: group.nama,
+        provider: group.provider,
+        jenis: group.jenis,
+        tipe: group.tipe,
+        sn: sn.id,
+        status: sn.status,
+        alokasi: sn.alokasiAwal || '',
+      }))
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet(canvasserRows),
+      'Canvasser'
+    );
+    sheets.push('Canvasser');
+    totalRows += canvasserRows.length;
+  }
+
+  if (file.opnameCount > 0 && params.opnames.length > 0) {
+    const opnameRows = params.opnames.flatMap((r) =>
+      r.items.map((item) => ({
+        Kode: r.kode,
+        Tanggal: r.date,
+        Lokasi: r.location,
+        Produk: item.name,
+        Sistem: item.system,
+        Fisik: item.physical,
+        Keterangan: item.note || '',
+      }))
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet(opnameRows),
+      'Rekap SO'
+    );
+    sheets.push('Rekap SO');
+    totalRows += opnameRows.length;
+  }
+
+  // Fallback jika file belum punya baris sama sekali
+  if (sheets.length === 0) {
+    const emptyWs = XLSX.utils.json_to_sheet([
+      {
+        No: 1,
+        'Last Update': formatIsoToDmy(new Date().toISOString().slice(0, 10)),
+        SPV: '',
+        'Canvasser ID': '',
+        'Canvasser Name': '',
+        'Product ID': '',
+        'Product Name': '',
+        'Total Product': 0,
+        'Total Payment': 0,
+        Catatan: '',
+      },
+    ]);
+    XLSX.utils.book_append_sheet(wb, emptyWs, 'Payment');
+    sheets.push('Payment');
+  }
+
+  const rawName = (file.fileName || 'file-excel-root.xlsx')
+    .trim()
+    .replace(/[\\/:*?"<>|]+/g, '_');
+  const lower = rawName.toLowerCase();
+
+  let exportedFileName = rawName;
+  let bookType: XLSX.BookType = 'xlsx';
+
+  if (lower.endsWith('.csv') && sheets.length === 1) {
+    bookType = 'csv';
+  } else if (lower.endsWith('.xls')) {
+    bookType = 'biff8';
+  } else if (lower.endsWith('.xlsx')) {
+    bookType = 'xlsx';
+  } else {
+    exportedFileName = `${rawName.replace(/\.csv$/i, '')}.xlsx`;
+    bookType = 'xlsx';
+  }
+
+  XLSX.writeFile(wb, exportedFileName, { bookType });
+  return { exportedFileName, sheets, totalRows };
 }
 
 function getRawField(row: Record<string, unknown>, keys: string[]): unknown {

@@ -179,10 +179,12 @@ async function fetchFromNeon(): Promise<StockDataset | null> {
     `,
     sql`
       SELECT
+        sn.id AS sn_row_id,
         sn.sn,
         sn.lokasi,
         sn.status,
         sn.alokasi_awal,
+        p.id AS product_id,
         p.nama AS product_nama,
         p.provider,
         p.jenis,
@@ -238,6 +240,7 @@ async function fetchFromNeon(): Promise<StockDataset | null> {
     if (!prodName) continue;
 
     const snItem: SerialNumberItem = {
+      rowId: raw.sn_row_id ? String(raw.sn_row_id) : undefined,
       id: String(raw.sn ?? ''),
       status: String(raw.status ?? 'Alokasi'),
       alokasiAwal: raw.alokasi_awal ? String(raw.alokasi_awal) : null,
@@ -257,6 +260,7 @@ async function fetchFromNeon(): Promise<StockDataset | null> {
     const key = `${prodName}::${canvName}`;
     if (!grouped[key]) {
       grouped[key] = {
+        productId: raw.product_id ? String(raw.product_id) : undefined,
         nama: prodName,
         provider: normalizeText(String(raw.provider ?? '')),
         jenis: normalizeSlug(String(raw.jenis ?? '')),
@@ -1189,4 +1193,514 @@ export async function listSyncLogs(limit = 50): Promise<SyncLogEntry[]> {
 
   const localLogs = await readLocalSyncLogs();
   return localLogs.slice(0, limit);
+}
+
+// ============================================================
+// ADMIN DIRECT EDIT: STOK GUDANG & SN CANVASSER
+// ============================================================
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isValidUuid(val: string | null | undefined): val is string {
+  return typeof val === 'string' && UUID_REGEX.test(val.trim());
+}
+
+export async function saveGudangItemAdmin(input: {
+  id?: string;
+  originalNama?: string;
+  nama: string;
+  provider: string;
+  jenis: string;
+  tipe: string;
+  stok: number;
+}): Promise<{ item: GudangItem; created: boolean }> {
+  const sql = getNeonSql();
+  if (!sql) {
+    throw new Error(
+      'Database Neon belum dikonfigurasi. Edit Stok Gudang memerlukan koneksi database aktif.'
+    );
+  }
+
+  const nama = input.nama.trim();
+  if (!nama) {
+    throw new Error('Nama produk wajib diisi.');
+  }
+  const provider = normalizeText(input.provider || 'lainnya') || 'lainnya';
+  const jenis = normalizeSlug(input.jenis || 'kartu-perdana') || 'kartu-perdana';
+  const tipe = normalizeText(input.tipe || 'paket') || 'paket';
+  const stok = Math.max(0, Math.round(Number(input.stok) || 0));
+  const label = formatIndonesianDate();
+
+  let targetProductId: string | null = null;
+  if (isValidUuid(input.id)) {
+    const found = (await sql`
+      SELECT id FROM public.products WHERE id = ${input.id.trim()}::uuid LIMIT 1
+    `) as Array<{ id: string }>;
+    targetProductId = found[0]?.id ?? null;
+  }
+
+  if (!targetProductId && input.originalNama?.trim()) {
+    const foundByName = (await sql`
+      SELECT id FROM public.products WHERE nama = ${input.originalNama.trim()} LIMIT 1
+    `) as Array<{ id: string }>;
+    targetProductId = foundByName[0]?.id ?? null;
+  }
+
+  let created = false;
+
+  if (targetProductId) {
+    const conflict = (await sql`
+      SELECT id FROM public.products
+      WHERE nama = ${nama} AND id <> ${targetProductId}::uuid
+      LIMIT 1
+    `) as Array<{ id: string }>;
+    if (conflict[0]) {
+      throw new Error(
+        `Nama produk "${nama}" sudah digunakan oleh SKU lain. Gunakan nama berbeda.`
+      );
+    }
+
+    await sql`
+      UPDATE public.products
+      SET
+        nama = ${nama},
+        provider = ${provider},
+        jenis = ${jenis},
+        tipe = ${tipe},
+        updated_at = NOW()
+      WHERE id = ${targetProductId}::uuid
+    `;
+  } else {
+    const existingByNewName = (await sql`
+      SELECT id FROM public.products WHERE nama = ${nama} LIMIT 1
+    `) as Array<{ id: string }>;
+
+    if (existingByNewName[0]) {
+      targetProductId = existingByNewName[0].id;
+      await sql`
+        UPDATE public.products
+        SET
+          provider = ${provider},
+          jenis = ${jenis},
+          tipe = ${tipe},
+          updated_at = NOW()
+        WHERE id = ${targetProductId}::uuid
+      `;
+    } else {
+      const inserted = (await sql`
+        INSERT INTO public.products (nama, provider, jenis, tipe, updated_at)
+        VALUES (${nama}, ${provider}, ${jenis}, ${tipe}, NOW())
+        RETURNING id
+      `) as Array<{ id: string }>;
+      targetProductId = inserted[0]?.id ?? null;
+      created = true;
+    }
+  }
+
+  if (!targetProductId) {
+    throw new Error('Gagal menyimpan data produk ke database.');
+  }
+
+  await sql`
+    INSERT INTO public.warehouse_stocks (product_id, stok, source_updated_label, updated_at)
+    VALUES (${targetProductId}::uuid, ${stok}, ${label}, NOW())
+    ON CONFLICT (product_id) DO UPDATE SET
+      stok = EXCLUDED.stok,
+      source_updated_label = EXCLUDED.source_updated_label,
+      updated_at = NOW()
+  `;
+
+  return {
+    created,
+    item: {
+      id: targetProductId,
+      nama,
+      provider,
+      jenis,
+      tipe,
+      stok,
+    },
+  };
+}
+
+export async function deleteGudangItemAdmin(input: {
+  id?: string;
+  nama?: string;
+}): Promise<{ deleted: boolean; nama: string }> {
+  const sql = getNeonSql();
+  if (!sql) {
+    throw new Error(
+      'Database Neon belum dikonfigurasi. Hapus Stok Gudang memerlukan koneksi database aktif.'
+    );
+  }
+
+  let product: { id: string; nama: string } | null = null;
+  if (isValidUuid(input.id)) {
+    const rows = (await sql`
+      SELECT id, nama FROM public.products WHERE id = ${input.id.trim()}::uuid LIMIT 1
+    `) as Array<{ id: string; nama: string }>;
+    product = rows[0] ?? null;
+  }
+  if (!product && input.nama?.trim()) {
+    const rows = (await sql`
+      SELECT id, nama FROM public.products WHERE nama = ${input.nama.trim()} LIMIT 1
+    `) as Array<{ id: string; nama: string }>;
+    product = rows[0] ?? null;
+  }
+
+  if (!product) {
+    return { deleted: false, nama: input.nama?.trim() || '' };
+  }
+
+  await sql`
+    DELETE FROM public.warehouse_stocks
+    WHERE product_id = ${product.id}::uuid
+  `;
+
+  // Hapus master product hanya jika tidak sedang dipakai oleh tabel serial_numbers
+  const snRef = (await sql`
+    SELECT COUNT(*)::int AS cnt
+    FROM public.serial_numbers
+    WHERE product_id = ${product.id}::uuid
+  `) as Array<{ cnt: number }>;
+
+  if ((snRef[0]?.cnt ?? 0) === 0) {
+    await sql`
+      DELETE FROM public.products WHERE id = ${product.id}::uuid
+    `;
+  }
+
+  return { deleted: true, nama: product.nama };
+}
+
+export interface CanvasserSnUpdateItem {
+  rowId?: string;
+  originalSn: string;
+  sn: string;
+  status: 'Alokasi' | 'Sell In' | 'Gudang';
+  canvasser: string;
+  alokasiAwal?: string | null;
+}
+
+export interface CanvasserSnCreateItem {
+  sn: string;
+  status: 'Alokasi' | 'Sell In' | 'Gudang';
+  canvasser: string;
+  alokasiAwal?: string | null;
+}
+
+export interface CanvasserSnDeleteItem {
+  rowId?: string;
+  sn: string;
+}
+
+function normalizeSnStatus(raw: string): 'Alokasi' | 'Sell In' | 'Gudang' {
+  if (raw === 'Sell In') return 'Sell In';
+  if (raw === 'Gudang') return 'Gudang';
+  return 'Alokasi';
+}
+
+export async function batchEditCanvasserSnAdmin(input: {
+  productId?: string;
+  productName: string;
+  provider?: string;
+  jenis?: string;
+  tipe?: string;
+  updates: CanvasserSnUpdateItem[];
+  creates: CanvasserSnCreateItem[];
+  deletes: CanvasserSnDeleteItem[];
+}): Promise<{
+  updatedCount: number;
+  createdCount: number;
+  deletedCount: number;
+}> {
+  const sql = getNeonSql();
+  if (!sql) {
+    throw new Error(
+      'Database Neon belum dikonfigurasi. Edit SN Canvasser memerlukan koneksi database aktif.'
+    );
+  }
+
+  const productName = input.productName.trim();
+  if (!productName) {
+    throw new Error('Nama produk wajib diberikan.');
+  }
+
+  let productId: string | null = null;
+  if (isValidUuid(input.productId)) {
+    const found = (await sql`
+      SELECT id FROM public.products WHERE id = ${input.productId.trim()}::uuid LIMIT 1
+    `) as Array<{ id: string }>;
+    productId = found[0]?.id ?? null;
+  }
+  if (!productId) {
+    const foundByName = (await sql`
+      SELECT id FROM public.products WHERE nama = ${productName} LIMIT 1
+    `) as Array<{ id: string }>;
+    productId = foundByName[0]?.id ?? null;
+  }
+  if (!productId) {
+    const inserted = (await sql`
+      INSERT INTO public.products (nama, provider, jenis, tipe, updated_at)
+      VALUES (
+        ${productName},
+        ${normalizeText(input.provider || 'lainnya') || 'lainnya'},
+        ${normalizeSlug(input.jenis || 'kartu-perdana') || 'kartu-perdana'},
+        ${normalizeText(input.tipe || 'paket') || 'paket'},
+        NOW()
+      )
+      RETURNING id
+    `) as Array<{ id: string }>;
+    productId = inserted[0]?.id ?? null;
+  }
+
+  if (!productId) {
+    throw new Error(`Produk "${productName}" tidak ditemukan di database.`);
+  }
+
+  // Ensure all target canvassers exist
+  const targetCanvassers = new Set<string>();
+  for (const u of input.updates) {
+    const c = u.canvasser.trim();
+    if (c && c.toLowerCase() !== 'gudang' && u.status !== 'Gudang') {
+      targetCanvassers.add(c);
+    }
+  }
+  for (const cr of input.creates) {
+    const c = cr.canvasser.trim();
+    if (c && c.toLowerCase() !== 'gudang' && cr.status !== 'Gudang') {
+      targetCanvassers.add(c);
+    }
+  }
+
+  const canvasserList = Array.from(targetCanvassers);
+  if (canvasserList.length > 0) {
+    const label = formatIndonesianDate();
+    const labels = canvasserList.map(() => label);
+    await sql`
+      INSERT INTO public.canvassers (nama, last_sync_label, updated_at)
+      SELECT * FROM unnest(
+        ${canvasserList}::text[],
+        ${labels}::text[],
+        array_fill(NOW(), ARRAY[${canvasserList.length}])
+      )
+      ON CONFLICT (nama) DO UPDATE SET
+        last_sync_label = EXCLUDED.last_sync_label,
+        updated_at = NOW()
+    `;
+  }
+
+  const allCanvassers = (await sql`
+    SELECT id, nama FROM public.canvassers
+  `) as Array<{ id: string; nama: string }>;
+  const canvasserIdByName = new Map<string, string>();
+  for (const c of allCanvassers) {
+    canvasserIdByName.set(c.nama, c.id);
+  }
+
+  // Load current SNs for this product
+  const existingProductSns = (await sql`
+    SELECT id, sn
+    FROM public.serial_numbers
+    WHERE product_id = ${productId}::uuid
+  `) as Array<{ id: string; sn: string }>;
+  const existingById = new Map(existingProductSns.map((r) => [r.id, r]));
+  const existingBySn = new Map(existingProductSns.map((r) => [r.sn, r]));
+
+  // Resolve deletes
+  const deleteIds = new Set<string>();
+  for (const d of input.deletes) {
+    if (isValidUuid(d.rowId) && existingById.has(d.rowId.trim())) {
+      deleteIds.add(d.rowId.trim());
+    } else if (d.sn?.trim()) {
+      const match = existingBySn.get(d.sn.trim());
+      if (match) deleteIds.add(match.id);
+    }
+  }
+
+  // Resolve updates
+  const resolvedUpdates: Array<{
+    rowId: string;
+    oldSn: string;
+    sn: string;
+    status: 'Alokasi' | 'Sell In' | 'Gudang';
+    canvasserId: string | null;
+    lokasi: 'Canvasser' | 'Gudang';
+    alokasiAwal: string | null;
+  }> = [];
+  const updatingRowIds = new Set<string>();
+
+  for (const u of input.updates) {
+    const cleanSn = u.sn.trim();
+    if (!cleanSn) {
+      throw new Error('Nomor SN/MSISDN tidak boleh kosong.');
+    }
+    const existingRow =
+      (isValidUuid(u.rowId) ? existingById.get(u.rowId.trim()) : undefined) ??
+      existingBySn.get(u.originalSn.trim());
+    if (!existingRow || deleteIds.has(existingRow.id)) continue;
+
+    const status = normalizeSnStatus(u.status);
+    const cleanCanv = u.canvasser.trim();
+    const isGudang =
+      status === 'Gudang' || !cleanCanv || cleanCanv.toLowerCase() === 'gudang';
+    const canvId = isGudang ? null : canvasserIdByName.get(cleanCanv) ?? null;
+
+    updatingRowIds.add(existingRow.id);
+    resolvedUpdates.push({
+      rowId: existingRow.id,
+      oldSn: existingRow.sn,
+      sn: cleanSn,
+      status,
+      canvasserId: canvId,
+      lokasi: canvId ? 'Canvasser' : 'Gudang',
+      alokasiAwal: u.alokasiAwal?.trim() || null,
+    });
+  }
+
+  // Validate SN uniqueness across untouched + updated + created rows for this product
+  const occupiedSns = new Set<string>();
+  for (const row of existingProductSns) {
+    if (!deleteIds.has(row.id) && !updatingRowIds.has(row.id)) {
+      occupiedSns.add(row.sn);
+    }
+  }
+  for (const u of resolvedUpdates) {
+    if (occupiedSns.has(u.sn)) {
+      throw new Error(
+        `SN "${u.sn}" duplikat atau sudah terdaftar untuk produk "${productName}".`
+      );
+    }
+    occupiedSns.add(u.sn);
+  }
+
+  const resolvedCreates: Array<{
+    sn: string;
+    status: 'Alokasi' | 'Sell In' | 'Gudang';
+    canvasserId: string | null;
+    lokasi: 'Canvasser' | 'Gudang';
+    alokasiAwal: string | null;
+  }> = [];
+
+  for (const cr of input.creates) {
+    const cleanSn = cr.sn.trim();
+    if (!cleanSn) continue;
+    if (occupiedSns.has(cleanSn)) {
+      throw new Error(
+        `SN baru "${cleanSn}" sudah terdaftar untuk produk "${productName}".`
+      );
+    }
+    occupiedSns.add(cleanSn);
+
+    const status = normalizeSnStatus(cr.status);
+    const cleanCanv = cr.canvasser.trim();
+    const isGudang =
+      status === 'Gudang' || !cleanCanv || cleanCanv.toLowerCase() === 'gudang';
+    const canvId = isGudang ? null : canvasserIdByName.get(cleanCanv) ?? null;
+
+    resolvedCreates.push({
+      sn: cleanSn,
+      status,
+      canvasserId: canvId,
+      lokasi: canvId ? 'Canvasser' : 'Gudang',
+      alokasiAwal: cr.alokasiAwal?.trim() || null,
+    });
+  }
+
+  // 1. Delete rows
+  const deleteIdList = Array.from(deleteIds);
+  if (deleteIdList.length > 0) {
+    await sql`
+      DELETE FROM public.serial_numbers
+      WHERE product_id = ${productId}::uuid
+        AND id = ANY(${deleteIdList}::uuid[])
+    `;
+  }
+
+  // 2. Update rows (two-phase SN rename to prevent swap UNIQUE collisions)
+  if (resolvedUpdates.length > 0) {
+    const renamedUpdates = resolvedUpdates.filter((u) => u.sn !== u.oldSn);
+    if (renamedUpdates.length > 0) {
+      const tmpIds = renamedUpdates.map((u) => u.rowId);
+      const tmpSns = renamedUpdates.map(
+        (u) => `__tmp_${u.rowId}_${Date.now()}`
+      );
+      await sql`
+        UPDATE public.serial_numbers AS s
+        SET sn = t.sn
+        FROM unnest(${tmpIds}::uuid[], ${tmpSns}::text[]) AS t(id, sn)
+        WHERE s.id = t.id AND s.product_id = ${productId}::uuid
+      `;
+    }
+
+    for (let i = 0; i < resolvedUpdates.length; i += 200) {
+      const chunk = resolvedUpdates.slice(i, i + 200);
+      const ids = chunk.map((u) => u.rowId);
+      const sns = chunk.map((u) => u.sn);
+      const canvIds = chunk.map((u) => u.canvasserId);
+      const lokasis = chunk.map((u) => u.lokasi);
+      const statuses = chunk.map((u) => u.status);
+      const alokasis = chunk.map((u) => u.alokasiAwal);
+
+      await sql`
+        UPDATE public.serial_numbers AS s
+        SET
+          sn = t.sn,
+          canvasser_id = t.canvasser_id,
+          lokasi = t.lokasi,
+          status = t.status::stock_item_status,
+          alokasi_awal = t.alokasi_awal,
+          updated_at = NOW()
+        FROM unnest(
+          ${ids}::uuid[],
+          ${sns}::text[],
+          ${canvIds}::uuid[],
+          ${lokasis}::text[],
+          ${statuses}::text[],
+          ${alokasis}::text[]
+        ) AS t(id, sn, canvasser_id, lokasi, status, alokasi_awal)
+        WHERE s.id = t.id AND s.product_id = ${productId}::uuid
+      `;
+    }
+  }
+
+  // 3. Insert newly created SNs
+  if (resolvedCreates.length > 0) {
+    for (let i = 0; i < resolvedCreates.length; i += 200) {
+      const chunk = resolvedCreates.slice(i, i + 200);
+      const sns = chunk.map((c) => c.sn);
+      const canvIds = chunk.map((c) => c.canvasserId);
+      const lokasis = chunk.map((c) => c.lokasi);
+      const statuses = chunk.map((c) => c.status);
+      const alokasis = chunk.map((c) => c.alokasiAwal);
+
+      await sql`
+        INSERT INTO public.serial_numbers (
+          sn, product_id, canvasser_id, lokasi, status, alokasi_awal, updated_at
+        )
+        SELECT
+          t.sn,
+          ${productId}::uuid,
+          t.canvasser_id,
+          t.lokasi,
+          t.status::stock_item_status,
+          t.alokasi_awal,
+          NOW()
+        FROM unnest(
+          ${sns}::text[],
+          ${canvIds}::uuid[],
+          ${lokasis}::text[],
+          ${statuses}::text[],
+          ${alokasis}::text[]
+        ) AS t(sn, canvasser_id, lokasi, status, alokasi_awal)
+      `;
+    }
+  }
+
+  return {
+    updatedCount: resolvedUpdates.length,
+    createdCount: resolvedCreates.length,
+    deletedCount: deleteIdList.length,
+  };
 }

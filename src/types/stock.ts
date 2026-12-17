@@ -11,12 +11,14 @@ export interface GudangItem {
 }
 
 export interface SerialNumberItem {
+  rowId?: string; // UUID row in public.serial_numbers (when backed by Neon)
   id: string; // MSISDN or Serial Number
   status: 'Alokasi' | 'Sell In' | 'Gudang' | string;
   alokasiAwal?: string | null;
 }
 
 export interface CanvasserProductGroup {
+  productId?: string;
   nama: string;
   provider: string;
   jenis: string;

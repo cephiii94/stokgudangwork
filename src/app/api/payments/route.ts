@@ -4,10 +4,10 @@ import {
   deletePayment,
   getPaymentsByIds,
   listPayments,
-  normalizePaymentStatus,
   savePayment,
   updatePaymentStatus,
 } from '@/lib/data/payment-service';
+import { touchExcelUploadStats } from '@/lib/data/excel-file-service';
 import { uploadReceiptToStorage } from '@/lib/storage/s3';
 import { getServerSessionUser, requireAdminAccess } from '@/lib/auth/server';
 import { isNeonAuthConfigured } from '@/lib/db/config';
@@ -78,9 +78,11 @@ export async function POST(request: NextRequest) {
     let metode = 'Transfer Bank';
     let nominal = 0;
     let status: PaymentStatus | undefined;
-    let senderName = '';
-    let transferDate = '';
+    let senderName: string | undefined;
+    let transferDate: string | undefined;
     let catatan = '';
+    let sourceFileId: string | undefined;
+    let sourceFileName: string | undefined;
     let removeResi = false;
     let quickResiOnly = false;
     let rawResiFile: File | null = null;
@@ -132,11 +134,18 @@ export async function POST(request: NextRequest) {
         rawStatus === 'sudah_upload' || rawStatus === 'belum_upload'
           ? rawStatus
           : undefined;
-      senderName = String(formData.get('senderName') || '')
-        .replace(/\s+/g, ' ')
-        .trim();
-      transferDate = String(formData.get('transferDate') || '').trim();
+      if (formData.has('senderName')) {
+        senderName = String(formData.get('senderName') || '')
+          .replace(/\s+/g, ' ')
+          .trim();
+      }
+      if (formData.has('transferDate')) {
+        transferDate = String(formData.get('transferDate') || '').trim();
+      }
       catatan = String(formData.get('catatan') || '').trim();
+      sourceFileId = String(formData.get('sourceFileId') || '').trim() || undefined;
+      sourceFileName =
+        String(formData.get('sourceFileName') || '').trim() || undefined;
       removeResi = String(formData.get('removeResi') || '') === 'true';
 
       const file = formData.get('resi');
@@ -161,6 +170,8 @@ export async function POST(request: NextRequest) {
         senderName?: string;
         transferDate?: string;
         catatan?: string;
+        sourceFileId?: string;
+        sourceFileName?: string;
         removeResi?: boolean;
         quickResiOnly?: boolean;
       };
@@ -185,11 +196,17 @@ export async function POST(request: NextRequest) {
         body.status === 'sudah_upload' || body.status === 'belum_upload'
           ? body.status
           : undefined;
-      senderName = String(body.senderName || '')
-        .replace(/\s+/g, ' ')
-        .trim();
-      transferDate = String(body.transferDate || '').trim();
+      if (body.senderName !== undefined) {
+        senderName = String(body.senderName || '')
+          .replace(/\s+/g, ' ')
+          .trim();
+      }
+      if (body.transferDate !== undefined) {
+        transferDate = String(body.transferDate || '').trim();
+      }
       catatan = String(body.catatan || '').trim();
+      sourceFileId = body.sourceFileId?.trim() || undefined;
+      sourceFileName = body.sourceFileName?.trim() || undefined;
       removeResi = Boolean(body.removeResi);
     }
 
@@ -201,7 +218,7 @@ export async function POST(request: NextRequest) {
           { status: 400 }
         );
       }
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(transferDate)) {
+      if (!transferDate || !/^\d{4}-\d{2}-\d{2}$/.test(transferDate)) {
         return NextResponse.json(
           {
             error:
@@ -295,9 +312,13 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (Number.isNaN(nominal) || nominal <= 0) {
+    if (Number.isNaN(nominal) || nominal < 0 || (!id && nominal <= 0)) {
       return NextResponse.json(
-        { error: 'Total Payment harus lebih dari 0.' },
+        {
+          error: id
+            ? 'Total Payment tidak boleh bernilai negatif.'
+            : 'Total Payment harus lebih dari 0.',
+        },
         { status: 400 }
       );
     }
@@ -319,11 +340,11 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    const resolvedStatus = uploadedResi
+    const resolvedStatus: PaymentStatus | undefined = uploadedResi
       ? 'sudah_upload'
       : removeResi
       ? 'belum_upload'
-      : normalizePaymentStatus(status, false);
+      : status;
 
     const result = await savePayment({
       id,
@@ -339,13 +360,22 @@ export async function POST(request: NextRequest) {
       nominal,
       status: resolvedStatus,
       senderName,
-      transferDate: transferDate || null,
+      transferDate:
+        transferDate !== undefined ? transferDate || null : undefined,
       catatan,
+      sourceFileId,
+      sourceFileName,
       resi: uploadedResi,
       removeResi,
       createdById: user?.id ?? null,
       createdByName: user?.name || 'Admin',
     });
+
+    if (result.record.sourceFileId) {
+      await touchExcelUploadStats(result.record.sourceFileId, {
+        updatedBy: user?.name || 'Admin',
+      });
+    }
 
     return NextResponse.json(result, { status: id ? 200 : 201 });
   } catch (error) {

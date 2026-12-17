@@ -102,6 +102,102 @@ export function useDeleteExcelFile() {
   });
 }
 
+export function useRenameExcelFile() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (payload: { id: string; fileName: string }) => {
+      const res = await fetch('/api/admin/files', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json.error || 'Gagal mengubah nama file Excel');
+      }
+      return json as {
+        ok: boolean;
+        file: ExcelUploadFile;
+        previousFileName: string;
+        updatedPayments: number;
+        message: string;
+      };
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['admin-excel-files'] });
+      queryClient.invalidateQueries({ queryKey: ['payments'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-sync-logs'] });
+    },
+  });
+}
+
+export interface BatchEditExcelRowUpdate {
+  id: string;
+  rowNo?: number | null;
+  date: string;
+  spv?: string;
+  canvasserId?: string;
+  canvasserName: string;
+  productId?: string;
+  productName?: string;
+  totalProduct: number;
+  nominal: number;
+  metode?: string;
+  catatan?: string;
+}
+
+export interface BatchEditExcelRowCreate {
+  rowNo?: number | null;
+  date: string;
+  spv?: string;
+  canvasserId?: string;
+  canvasserName: string;
+  productId?: string;
+  productName?: string;
+  totalProduct: number;
+  nominal: number;
+  metode?: string;
+  catatan?: string;
+}
+
+export function useBatchEditExcelFilePayments() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (payload: {
+      fileId: string;
+      updates: BatchEditExcelRowUpdate[];
+      creates: BatchEditExcelRowCreate[];
+      deleteIds: string[];
+    }) => {
+      const res = await fetch('/api/admin/files/rows', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(
+          json.error || 'Gagal menyimpan perubahan isi file Excel'
+        );
+      }
+      return json as {
+        ok: boolean;
+        updatedCount: number;
+        createdCount: number;
+        deletedCount: number;
+        remainingCount: number;
+        file: ExcelUploadFile;
+        message: string;
+      };
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['admin-excel-files'] });
+      queryClient.invalidateQueries({ queryKey: ['payments'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-sync-logs'] });
+    },
+  });
+}
+
 export function useAdminUsers(enabled = true) {
   return useQuery<{ users: AdminUserItem[]; databaseConfigured: boolean }>({
     queryKey: ['admin-users'],
