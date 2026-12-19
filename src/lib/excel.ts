@@ -85,12 +85,272 @@ export function detectCategoryFromFileName(
   return null;
 }
 
+/**
+ * Normalisasi header ZIP / ZIP64 Data Descriptor sebelum dibaca SheetJS (xlsx@0.18.5).
+ *
+ * File .xlsx hasil ekspor dari beberapa aplikasi (Google Sheets, LibreOffice, ERP/POI, dll.)
+ * menulis ZIP64 Data Descriptor (8 byte per field) dengan bit 3 (0x0008) aktif pada Local File Header.
+ * Parser ZIP milik xlsx@0.18.5 hanya membaca 4 byte sehingga:
+ *   1) Memunculkan error console palsu `Bad uncompressed size: X != 0`
+ *   2) Memaksa inflate() melakukan ratusan realloc buffer linear (bisa bikin tab freeze pada sheet besar).
+ *
+ * Helper ini menyalin ukuran asli & CRC32 dari Central Directory (+ ZIP64 extra field 0x0001 bila ada)
+ * ke Local File Header dan membersihkan bit 3, tanpa mengubah offset byte file sedikit pun.
+ */
+export function normalizeZip64DataDescriptors(
+  input: ArrayBuffer | Uint8Array
+): Uint8Array {
+  const src = input instanceof Uint8Array ? input : new Uint8Array(input);
+  // Hanya proses arsip ZIP (signature PK); .xls (OLE2) dan .csv langsung dilewati
+  if (src.length < 22 || src[0] !== 0x50 || src[1] !== 0x4b) {
+    return src;
+  }
+
+  try {
+    const view = new DataView(src.buffer, src.byteOffset, src.byteLength);
+
+    // Cari End of Central Directory (EOCD: 0x06054b50) dari akhir file
+    const minEocd = Math.max(0, src.length - 65557);
+    let eocdPos = -1;
+    let fallbackEocdPos = -1;
+    for (let i = src.length - 22; i >= minEocd; i--) {
+      if (
+        src[i] === 0x50 &&
+        src[i + 1] === 0x4b &&
+        src[i + 2] === 0x05 &&
+        src[i + 3] === 0x06
+      ) {
+        if (fallbackEocdPos === -1) fallbackEocdPos = i;
+        const commentLen = view.getUint16(i + 20, true);
+        if (i + 22 + commentLen === src.length) {
+          eocdPos = i;
+          break;
+        }
+      }
+    }
+    if (eocdPos === -1) eocdPos = fallbackEocdPos;
+    if (eocdPos === -1) return src;
+
+    const entryCount = view.getUint16(eocdPos + 10, true);
+    const cdSize = view.getUint32(eocdPos + 12, true);
+    const cdOffset = view.getUint32(eocdPos + 16, true);
+
+    if (
+      entryCount === 0xffff ||
+      cdOffset === 0xffffffff ||
+      cdOffset + cdSize > src.length
+    ) {
+      return src;
+    }
+
+    let out: Uint8Array | null = null;
+    let outView: DataView | null = null;
+    const ensureMutable = (): DataView => {
+      if (!out || !outView) {
+        out = new Uint8Array(src);
+        outView = new DataView(out.buffer, out.byteOffset, out.byteLength);
+      }
+      return outView;
+    };
+
+    let pos = cdOffset;
+    const cdEnd = cdOffset + cdSize;
+    for (let idx = 0; idx < entryCount && pos + 46 <= cdEnd; idx++) {
+      if (view.getUint32(pos, true) !== 0x02014b50) break;
+
+      const cdFlags = view.getUint16(pos + 8, true);
+      const cdCrc32 = view.getUint32(pos + 16, true);
+      const cdCsz = view.getUint32(pos + 20, true);
+      const cdUsz = view.getUint32(pos + 24, true);
+      const nameLen = view.getUint16(pos + 28, true);
+      const extraLen = view.getUint16(pos + 30, true);
+      const commentLen = view.getUint16(pos + 32, true);
+      const cdLocalOffset = view.getUint32(pos + 42, true);
+
+      const extraStart = pos + 46 + nameLen;
+      const nextPos = extraStart + extraLen + commentLen;
+      if (nextPos > cdEnd) break;
+
+      let resolvedCsz = cdCsz;
+      let resolvedUsz = cdUsz;
+      let resolvedLocalOffset = cdLocalOffset;
+      let unresolvable64 = false;
+
+      // Jika Central Directory memakai sentinel 0xFFFFFFFF, baca ZIP64 extra field (0x0001)
+      if (
+        cdUsz === 0xffffffff ||
+        cdCsz === 0xffffffff ||
+        cdLocalOffset === 0xffffffff
+      ) {
+        let exPos = extraStart;
+        const exEnd = extraStart + extraLen;
+        while (exPos + 4 <= exEnd) {
+          const headerId = view.getUint16(exPos, true);
+          const dataSize = view.getUint16(exPos + 2, true);
+          const dataStart = exPos + 4;
+          const dataEnd = dataStart + dataSize;
+          if (dataEnd > exEnd) break;
+
+          if (headerId === 0x0001) {
+            let cursor = dataStart;
+            const readUint64ToSafe32 = (): number | null => {
+              if (cursor + 8 > dataEnd) return null;
+              const lo = view.getUint32(cursor, true);
+              const hi = view.getUint32(cursor + 4, true);
+              cursor += 8;
+              if (hi !== 0 || lo >= 0xffffffff) return null;
+              return lo;
+            };
+            if (cdUsz === 0xffffffff) {
+              const v = readUint64ToSafe32();
+              if (v === null) unresolvable64 = true;
+              else resolvedUsz = v;
+            }
+            if (!unresolvable64 && cdCsz === 0xffffffff) {
+              const v = readUint64ToSafe32();
+              if (v === null) unresolvable64 = true;
+              else resolvedCsz = v;
+            }
+            if (!unresolvable64 && cdLocalOffset === 0xffffffff) {
+              const v = readUint64ToSafe32();
+              if (v === null) unresolvable64 = true;
+              else resolvedLocalOffset = v;
+            }
+            break;
+          }
+          exPos = dataEnd;
+        }
+        if (
+          resolvedUsz === 0xffffffff ||
+          resolvedCsz === 0xffffffff ||
+          resolvedLocalOffset === 0xffffffff
+        ) {
+          unresolvable64 = true;
+        }
+      }
+
+      if (
+        !unresolvable64 &&
+        resolvedLocalOffset + 30 <= src.length &&
+        view.getUint32(resolvedLocalOffset, true) === 0x04034b50
+      ) {
+        const localFlags = view.getUint16(resolvedLocalOffset + 6, true);
+        const localCsz = view.getUint32(resolvedLocalOffset + 18, true);
+        const localUsz = view.getUint32(resolvedLocalOffset + 22, true);
+
+        const needsLocalPatch =
+          (localFlags & 0x0008) !== 0 ||
+          localCsz !== resolvedCsz ||
+          localUsz !== resolvedUsz;
+        const needsCdPatch =
+          (cdFlags & 0x0008) !== 0 ||
+          cdCsz !== resolvedCsz ||
+          cdUsz !== resolvedUsz ||
+          cdLocalOffset !== resolvedLocalOffset;
+
+        if (needsLocalPatch || needsCdPatch) {
+          const mv = ensureMutable();
+          if (needsLocalPatch) {
+            mv.setUint16(resolvedLocalOffset + 6, localFlags & ~0x0008, true);
+            mv.setUint32(resolvedLocalOffset + 14, cdCrc32, true);
+            mv.setUint32(resolvedLocalOffset + 18, resolvedCsz, true);
+            mv.setUint32(resolvedLocalOffset + 22, resolvedUsz, true);
+          }
+          if (needsCdPatch) {
+            mv.setUint16(pos + 8, cdFlags & ~0x0008, true);
+            mv.setUint32(pos + 20, resolvedCsz, true);
+            mv.setUint32(pos + 24, resolvedUsz, true);
+            mv.setUint32(pos + 42, resolvedLocalOffset, true);
+          }
+        }
+      }
+
+      pos = nextPos;
+    }
+
+    return out ?? src;
+  } catch {
+    return src;
+  }
+}
+
+/**
+ * Pangkas rentang `!ref` worksheet mode dense agar ribuan baris/kolom kosong terformat
+ * (misal border hingga baris 1.048.576) tidak ikut dialokasikan saat konversi JSON.
+ */
+function trimDenseWorksheetRange(ws: XLSX.WorkSheet): void {
+  const denseRows: unknown = ws;
+  if (!Array.isArray(denseRows)) return;
+  let minR = Number.POSITIVE_INFINITY;
+  let maxR = -1;
+  let minC = Number.POSITIVE_INFINITY;
+  let maxC = -1;
+
+  for (const rowKey of Object.keys(denseRows)) {
+    const r = Number(rowKey);
+    if (!Number.isInteger(r) || r < 0) continue;
+    const row = denseRows[r] as Array<XLSX.CellObject | undefined> | undefined;
+    if (!Array.isArray(row)) continue;
+
+    for (const colKey of Object.keys(row)) {
+      const c = Number(colKey);
+      if (!Number.isInteger(c) || c < 0) continue;
+      const cell = row[c];
+      if (!cell || cell.t === 'z') continue;
+      if (cell.v === undefined || cell.v === null) continue;
+      if (typeof cell.v === 'string' && cell.v.trim() === '') continue;
+
+      if (r < minR) minR = r;
+      if (r > maxR) maxR = r;
+      if (c < minC) minC = c;
+      if (c > maxC) maxC = c;
+    }
+  }
+
+  if (maxR >= minR && maxC >= minC) {
+    ws['!ref'] = XLSX.utils.encode_range({
+      s: { r: minR, c: minC },
+      e: { r: maxR, c: maxC },
+    });
+  } else {
+    delete ws['!ref'];
+  }
+}
+
+/**
+ * Sidik jari deterministik baris Payment untuk mendeteksi baris duplikat lintas file Excel.
+ */
+export function buildPaymentRowFingerprint(row: {
+  date: string;
+  canvasserId?: string;
+  canvasserName: string;
+  productId?: string;
+  productName?: string;
+  totalProduct: number;
+  nominal: number;
+}): string {
+  const datePart = String(row.date ?? '').trim();
+  const canvPart = (row.canvasserId || row.canvasserName || '')
+    .trim()
+    .toLowerCase();
+  const prodPart = (row.productId || row.productName || 'general')
+    .trim()
+    .toLowerCase();
+  const qtyPart = Math.max(0, Math.round(Number(row.totalProduct) || 0));
+  const nomPart = Math.max(0, Math.round(Number(row.nominal) || 0));
+  return `${datePart}::${canvPart}::${prodPart}::${qtyPart}::${nomPart}`;
+}
+
 function extractSheetRowsWithSmartHeader(
   ws: XLSX.WorkSheet
 ): Record<string, unknown>[] {
+  trimDenseWorksheetRange(ws);
+  if (!ws['!ref']) return [];
+
   const matrix = XLSX.utils.sheet_to_json<unknown[]>(ws, {
     header: 1,
     defval: '',
+    blankrows: false,
   });
   if (matrix.length === 0) return [];
 
@@ -119,6 +379,7 @@ function extractSheetRowsWithSmartHeader(
   if (bestScore <= 0) {
     return XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, {
       defval: '',
+      blankrows: false,
     });
   }
 
@@ -138,7 +399,12 @@ function extractSheetRowsWithSmartHeader(
 
     const obj: Record<string, unknown> = {};
     for (let c = 0; c < headerCells.length; c++) {
-      obj[headerCells[c]] = rawRow[c] ?? '';
+      const key = headerCells[c];
+      const val = rawRow[c] ?? '';
+      // Jika ada dua kolom dengan judul sama, jangan timpa nilai berisi dengan sel kosong
+      if (!(key in obj) || (obj[key] === '' && val !== '')) {
+        obj[key] = val;
+      }
     }
     rows.push(obj);
   }
@@ -836,7 +1102,15 @@ export async function parseExcelOrCsvFile(
   targetHint: ExcelParseTarget = 'auto'
 ): Promise<SyncPayload> {
   const buffer = await file.arrayBuffer();
-  const wb = XLSX.read(buffer, { type: 'array', cellDates: false });
+  const normalizedBytes = normalizeZip64DataDescriptors(buffer);
+  const wb = XLSX.read(normalizedBytes, {
+    type: 'array',
+    cellDates: false,
+    cellFormula: false,
+    cellHTML: false,
+    cellStyles: false,
+    dense: true,
+  });
 
   const fileNameHint =
     targetHint === 'auto' ? detectCategoryFromFileName(file.name) : null;
