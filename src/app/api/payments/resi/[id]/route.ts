@@ -5,32 +5,56 @@ import {
   getReceiptPresignedUrl,
   streamReceiptFromStorage,
 } from '@/lib/storage/s3';
-import { getServerSessionUser } from '@/lib/auth/server';
-import { isGuestSession } from '@/lib/auth/guest';
-import { isNeonAuthConfigured } from '@/lib/db/config';
+import {
+  requireReceiptSessionAccess,
+  verifyPaymentReceiptOwnership,
+} from '@/lib/auth/server';
 
 export const dynamic = 'force-dynamic';
 
-function buildHtmlMessage(title: string, message: string, status: number) {
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildHtmlMessage(
+  title: string,
+  message: string,
+  status: number,
+  cta?: { href: string; label: string }
+) {
+  const safeTitle = escapeHtml(title);
+  const safeMessage = escapeHtml(message);
+  const ctaHref = escapeHtml(cta?.href || '/payment');
+  const ctaLabel = escapeHtml(cta?.label || 'Kembali ke Halaman Payment');
   const html = `<!DOCTYPE html>
 <html lang="id">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${title} - STOK GUDANG | PPU</title>
+  <title>${safeTitle} - STOK GUDANG | PPU</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; background: #f8fafc; color: #0f172a; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 16px; }
     .card { max-width: 440px; width: 100%; background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 24px; box-shadow: 0 10px 25px rgba(15,23,42,0.06); }
     h1 { font-size: 18px; margin: 0 0 8px; }
     p { font-size: 14px; color: #475569; margin: 0 0 18px; line-height: 1.5; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; }
     a { display: inline-block; background: #2563eb; color: #fff; text-decoration: none; font-size: 13px; font-weight: 600; padding: 10px 16px; border-radius: 10px; }
+    a.secondary { background: #f1f5f9; color: #334155; }
   </style>
 </head>
 <body>
   <div class="card">
-    <h1>${title}</h1>
-    <p>${message}</p>
-    <a href="/payment">Kembali ke Halaman Payment</a>
+    <h1>${safeTitle}</h1>
+    <p>${safeMessage}</p>
+    <div class="actions">
+      <a href="${ctaHref}">${ctaLabel}</a>
+      ${cta ? '<a class="secondary" href="/payment">Kembali ke Payment</a>' : ''}
+    </div>
   </div>
 </body>
 </html>`;
@@ -56,24 +80,34 @@ export async function GET(
     const streamMode = searchParams.get('stream') === '1';
     const downloadMode = searchParams.get('download') === '1';
 
-    if (isNeonAuthConfigured()) {
-      const [user, guest] = await Promise.all([
-        getServerSessionUser(),
-        isGuestSession(),
-      ]);
-      if (!user && !guest) {
-        if (streamMode) {
-          return NextResponse.json(
-            { error: 'Unauthorized. Silakan login untuk mengunduh resi.' },
-            { status: 401 }
-          );
-        }
+    // 1. Validasi sesi: blokir Guest (403) & wajib login akun resmi (401 / redirect)
+    const sessionCheck = await requireReceiptSessionAccess();
+    if (!sessionCheck.allowed) {
+      const nextTarget = `${request.nextUrl.pathname}${request.nextUrl.search}`;
+      const loginUrl = new URL('/login', request.url);
+      loginUrl.searchParams.set('next', nextTarget);
 
-        const nextTarget = `${request.nextUrl.pathname}${request.nextUrl.search}`;
-        const loginUrl = new URL('/login', request.url);
-        loginUrl.searchParams.set('next', nextTarget);
+      if (streamMode) {
+        return NextResponse.json(
+          { error: sessionCheck.error || 'Akses bukti resi ditolak.' },
+          { status: sessionCheck.status ?? 401 }
+        );
+      }
+
+      if (sessionCheck.status === 401) {
         return NextResponse.redirect(loginUrl);
       }
+
+      return buildHtmlMessage(
+        'Akses Bukti Resi Dibatasi',
+        sessionCheck.error ||
+          'Mode Guest tidak diizinkan membuka bukti resi. Silakan login menggunakan akun resmi Anda.',
+        403,
+        {
+          href: `${loginUrl.pathname}${loginUrl.search}`,
+          label: 'Login dengan Akun Resmi',
+        }
+      );
     }
 
     if (!cleanId) {
@@ -102,6 +136,27 @@ export async function GET(
         'Bukti Payment Tidak Ditemukan',
         'File bukti payment belum diunggah atau data transaksi sudah dihapus dari sistem.',
         404
+      );
+    }
+
+    // 2. Validasi kepemilikan: Admin (semua), Supervisor (SPV sendiri), Canvasser (transaksi sendiri)
+    const ownership = verifyPaymentReceiptOwnership(sessionCheck.user, payment);
+    if (!ownership.allowed) {
+      if (streamMode) {
+        return NextResponse.json(
+          {
+            error:
+              ownership.error ||
+              'Akses ditolak. Anda tidak memiliki izin mengakses bukti resi ini.',
+          },
+          { status: 403 }
+        );
+      }
+      return buildHtmlMessage(
+        'Akses Bukti Resi Ditolak',
+        ownership.error ||
+          'Anda tidak memiliki izin mengakses bukti resi milik SPV/Canvasser lain.',
+        403
       );
     }
 

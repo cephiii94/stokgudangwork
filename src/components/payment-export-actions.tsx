@@ -40,6 +40,10 @@ interface PaymentExportActionsProps {
   /** Label ringkasan filter non-tanggal yang aktif (misal "SPV: ARMY • Status: Sudah Upload") */
   baseFilterLabel?: string;
   compact?: boolean;
+  /** Apakah user boleh mengunduh arsip ZIP berisi file bukti resi (false untuk mode Guest) */
+  allowZipArchive?: boolean;
+  /** Filter izin akses file bukti resi per baris (agar SPV/Canvasser hanya mengunduh resi miliknya) */
+  canAccessReceipt?: (record: PaymentRecord) => boolean;
 }
 
 const MONTH_NAMES_ID = [
@@ -106,6 +110,8 @@ export function PaymentExportActions({
   baseFilenameSuffix,
   baseFilterLabel,
   compact = false,
+  allowZipArchive = true,
+  canAccessReceipt,
 }: PaymentExportActionsProps) {
   const { showToast } = useToast();
   const [modalOpen, setModalOpen] = useState(false);
@@ -152,6 +158,9 @@ export function PaymentExportActions({
       return;
     }
 
+    const effectiveFormat: ExportFormat =
+      targetFormat === 'zip' && !allowZipArchive ? 'excel' : targetFormat;
+
     const latestMonth =
       availableMonths[0]?.ym || toIsoDateLocal(new Date()).slice(0, 7);
     const defaultStart =
@@ -159,7 +168,7 @@ export function PaymentExportActions({
     const defaultEnd =
       dateBounds.max || getMonthBounds(latestMonth).end;
 
-    setExportFormat(targetFormat);
+    setExportFormat(effectiveFormat);
     setProgress(null);
     setResult(null);
 
@@ -274,9 +283,17 @@ export function PaymentExportActions({
     });
   }, [records, periodMode, selectedMonth, startDate, endDate, isRangeInvalid]);
 
+  // Untuk arsip ZIP, hanya ikutkan file bukti resi yang memang boleh diakses oleh akun saat ini
+  const zipScopedRecords = useMemo(() => {
+    if (!canAccessReceipt) return periodFilteredRecords;
+    return periodFilteredRecords.map((r) =>
+      r.resiKey && !canAccessReceipt(r) ? { ...r, resiKey: null } : r
+    );
+  }, [periodFilteredRecords, canAccessReceipt]);
+
   const plan = useMemo(
-    () => preparePaymentArchivePlan(periodFilteredRecords),
-    [periodFilteredRecords]
+    () => preparePaymentArchivePlan(zipScopedRecords),
+    [zipScopedRecords]
   );
 
   const totalNominal = useMemo(
@@ -357,6 +374,14 @@ export function PaymentExportActions({
       return;
     }
 
+    if (exportFormat === 'zip' && !allowZipArchive) {
+      showToast(
+        'Mode Guest tidak diizinkan mengunduh arsip file bukti resi. Silakan login dengan akun resmi.',
+        'warning'
+      );
+      return;
+    }
+
     // Export Arsip (.zip)
     const controller = new AbortController();
     abortRef.current = controller;
@@ -374,7 +399,7 @@ export function PaymentExportActions({
 
     try {
       const exportResult = await exportPaymentsArchiveZip(
-        periodFilteredRecords,
+        zipScopedRecords,
         {
           filenameSuffix: exportMeta.filenameSuffix,
           filterLabel: exportMeta.filterLabel,
@@ -453,20 +478,22 @@ export function PaymentExportActions({
           <span className="sm:hidden">Excel</span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => openExportModal('zip')}
-          disabled={records.length === 0}
-          title="Export Arsip (.zip) berisi Excel + seluruh file bukti payment dengan pilihan bulan/rentang tanggal"
-          className={cn(
-            'inline-flex items-center gap-1.5 rounded-xl border border-[var(--brand-primary)]/40 bg-[var(--brand-primary)]/10 font-semibold text-[var(--brand-primary)] transition hover:bg-[var(--brand-primary)] hover:text-white disabled:cursor-not-allowed disabled:opacity-50',
-            compact ? 'px-2.5 py-1.5 text-xs' : 'px-2.5 py-1.5 text-xs md:px-3'
-          )}
-        >
-          <FolderArchive className="h-3.5 w-3.5 shrink-0" />
-          <span className="hidden sm:inline">Arsip (.zip)</span>
-          <span className="sm:hidden">ZIP</span>
-        </button>
+        {allowZipArchive && (
+          <button
+            type="button"
+            onClick={() => openExportModal('zip')}
+            disabled={records.length === 0}
+            title="Export Arsip (.zip) berisi Excel + file bukti payment yang Anda miliki"
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded-xl border border-[var(--brand-primary)]/40 bg-[var(--brand-primary)]/10 font-semibold text-[var(--brand-primary)] transition hover:bg-[var(--brand-primary)] hover:text-white disabled:cursor-not-allowed disabled:opacity-50',
+              compact ? 'px-2.5 py-1.5 text-xs' : 'px-2.5 py-1.5 text-xs md:px-3'
+            )}
+          >
+            <FolderArchive className="h-3.5 w-3.5 shrink-0" />
+            <span className="hidden sm:inline">Arsip (.zip)</span>
+            <span className="sm:hidden">ZIP</span>
+          </button>
+        )}
       </div>
 
       <Modal
@@ -549,13 +576,19 @@ export function PaymentExportActions({
 
               <button
                 type="button"
-                disabled={exporting}
+                disabled={exporting || !allowZipArchive}
+                title={
+                  !allowZipArchive
+                    ? 'Unduh arsip file bukti resi memerlukan login akun resmi'
+                    : undefined
+                }
                 onClick={() => {
+                  if (!allowZipArchive) return;
                   setExportFormat('zip');
                   setResult(null);
                 }}
                 className={cn(
-                  'flex items-start gap-2.5 rounded-xl border p-3 text-left transition disabled:opacity-60',
+                  'flex items-start gap-2.5 rounded-xl border p-3 text-left transition disabled:cursor-not-allowed disabled:opacity-50',
                   exportFormat === 'zip'
                     ? 'border-[var(--brand-primary)] bg-[var(--brand-primary)]/10 ring-1 ring-[var(--brand-primary)]/40'
                     : 'border-[var(--border-color)] bg-[var(--bg-page)] hover:border-[var(--brand-primary)]/50'

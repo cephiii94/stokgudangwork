@@ -36,11 +36,7 @@ function resolveSafeNextPath(): string {
 
 function resolveGuestTargetPath(): string {
   const nextPath = resolveSafeNextPath();
-  if (
-    nextPath === '/payment' ||
-    nextPath.startsWith('/payment?') ||
-    nextPath.startsWith('/api/payments/resi/')
-  ) {
+  if (nextPath === '/payment' || nextPath.startsWith('/payment?')) {
     return nextPath;
   }
   return '/payment';
@@ -248,9 +244,11 @@ export default function LoginPage() {
           <div className="mb-5 flex items-start gap-2.5 rounded-xl border border-blue-200 bg-blue-50/80 p-3.5 text-xs text-blue-900 dark:border-blue-900/60 dark:bg-blue-950/40 dark:text-blue-200">
             <ReceiptText className="mt-0.5 h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
             <p className="leading-relaxed">
-              Anda membuka tautan <strong>bukti payment</strong>. Masuk dengan
-              akun Anda atau klik tombol <strong>Masuk sebagai Guest</strong> di
-              bawah untuk langsung melihat bukti secara read-only.
+              Anda membuka tautan <strong>bukti resi payment</strong>. Demi
+              keamanan, silakan masuk menggunakan{' '}
+              <strong>akun resmi Anda</strong> (Admin / SPV / Canvasser terkait)
+              untuk melihat file resi. Mode Guest tidak dapat membuka bukti
+              resi.
             </p>
           </div>
         )}
@@ -391,40 +389,43 @@ export default function LoginPage() {
           )}
         </form>
 
-        {/* Tombol Guest (Read-Only) untuk user yang hanya ingin melihat bukti payment */}
-        <div className="mt-5">
-          <div className="mb-4 flex items-center gap-3">
-            <div className="h-px flex-1 bg-[var(--border-color)]" />
-            <span className="text-[11px] font-medium text-[var(--text-muted)]">
-              atau
-            </span>
-            <div className="h-px flex-1 bg-[var(--border-color)]" />
-          </div>
-
-          <button
-            type="button"
-            onClick={handleGuestLogin}
-            disabled={loading || guestLoading || statusLoading}
-            className="flex w-full items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-4 py-2.5 text-sm font-semibold text-[var(--text-primary)] transition hover:border-[var(--brand-primary)] hover:bg-[var(--brand-primary)]/5 hover:text-[var(--brand-primary)] disabled:opacity-50"
-          >
-            <span className="inline-flex items-center gap-2">
-              <Eye className="h-4 w-4 shrink-0 text-[var(--brand-primary)]" />
-              <span>
-                {guestLoading
-                  ? 'Membuka Mode Guest...'
-                  : 'Masuk sebagai Guest'}
+        {/* Tombol Guest (Read-Only) — hanya melihat ringkasan/status, bukan file bukti resi */}
+        {!isResiNextTarget && (
+          <div className="mt-5">
+            <div className="mb-4 flex items-center gap-3">
+              <div className="h-px flex-1 bg-[var(--border-color)]" />
+              <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                atau
               </span>
-            </span>
-            <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">
-              Read-Only
-            </span>
-          </button>
+              <div className="h-px flex-1 bg-[var(--border-color)]" />
+            </div>
 
-          <p className="mt-2 text-center text-[11px] leading-relaxed text-[var(--text-muted)]">
-            Hanya ingin melihat <strong>bukti payment</strong> tanpa login?
-            Gunakan mode Guest (akses baca saja).
-          </p>
-        </div>
+            <button
+              type="button"
+              onClick={handleGuestLogin}
+              disabled={loading || guestLoading || statusLoading}
+              className="flex w-full items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-4 py-2.5 text-sm font-semibold text-[var(--text-primary)] transition hover:border-[var(--brand-primary)] hover:bg-[var(--brand-primary)]/5 hover:text-[var(--brand-primary)] disabled:opacity-50"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Eye className="h-4 w-4 shrink-0 text-[var(--brand-primary)]" />
+                <span>
+                  {guestLoading
+                    ? 'Membuka Mode Guest...'
+                    : 'Masuk sebagai Guest'}
+                </span>
+              </span>
+              <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">
+                Read-Only
+              </span>
+            </button>
+
+            <p className="mt-2 text-center text-[11px] leading-relaxed text-[var(--text-muted)]">
+              Ingin melihat <strong>ringkasan status payment</strong> tanpa
+              login? Gunakan mode Guest (file bukti resi tetap memerlukan login
+              akun resmi).
+            </p>
+          </div>
+        )}
       </div>
     </div>
   );

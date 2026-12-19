@@ -1,28 +1,28 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getPaymentById } from '@/lib/data/payment-service';
+import {
+  getPaymentById,
+  getPaymentsByResiKey,
+} from '@/lib/data/payment-service';
 import {
   getReceiptPresignedUrl,
   readLocalReceiptFile,
 } from '@/lib/storage/s3';
-import { getServerSessionUser } from '@/lib/auth/server';
-import { isGuestSession } from '@/lib/auth/guest';
-import { isNeonAuthConfigured } from '@/lib/db/config';
+import {
+  requireReceiptSessionAccess,
+  verifyPaymentReceiptOwnership,
+} from '@/lib/auth/server';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
   try {
-    if (isNeonAuthConfigured()) {
-      const [user, guest] = await Promise.all([
-        getServerSessionUser(),
-        isGuestSession(),
-      ]);
-      if (!user && !guest) {
-        return NextResponse.json(
-          { error: 'Unauthorized. Silakan login untuk melihat resi.' },
-          { status: 401 }
-        );
-      }
+    // 1. Validasi sesi: blokir Guest (403) & wajib login akun resmi (401)
+    const sessionCheck = await requireReceiptSessionAccess();
+    if (!sessionCheck.allowed) {
+      return NextResponse.json(
+        { error: sessionCheck.error || 'Akses bukti resi ditolak.' },
+        { status: sessionCheck.status ?? 401 }
+      );
     }
 
     const { searchParams } = new URL(request.url);
@@ -32,6 +32,23 @@ export async function GET(request: NextRequest) {
 
     // Mode stream file lokal (fallback dev sebelum S3 cloudra.id diisi)
     if (rawMode && keyParam) {
+      // Pastikan user non-admin hanya bisa membuka file lokal yang dimiliki transaksinya
+      if (sessionCheck.user && sessionCheck.user.role !== 'admin') {
+        const linkedPayments = await getPaymentsByResiKey(keyParam);
+        const hasOwnedRecord = linkedPayments.some(
+          (p) => verifyPaymentReceiptOwnership(sessionCheck.user, p).allowed
+        );
+        if (!hasOwnedRecord) {
+          return NextResponse.json(
+            {
+              error:
+                'Akses ditolak. Anda tidak memiliki izin membuka file bukti resi ini.',
+            },
+            { status: 403 }
+          );
+        }
+      }
+
       const localFile = await readLocalReceiptFile(keyParam);
       if (!localFile) {
         return NextResponse.json(
@@ -44,7 +61,7 @@ export async function GET(request: NextRequest) {
         status: 200,
         headers: {
           'Content-Type': localFile.mimeType,
-          'Cache-Control': 'private, max-age=300',
+          'Cache-Control': 'private, no-store',
         },
       });
     }
@@ -64,6 +81,19 @@ export async function GET(request: NextRequest) {
       );
     }
 
+    // 2. Validasi kepemilikan: Admin (semua), Supervisor (SPV sendiri), Canvasser (transaksi sendiri)
+    const ownership = verifyPaymentReceiptOwnership(sessionCheck.user, payment);
+    if (!ownership.allowed) {
+      return NextResponse.json(
+        {
+          error:
+            ownership.error ||
+            'Akses ditolak. Anda tidak memiliki izin mengakses bukti resi ini.',
+        },
+        { status: 403 }
+      );
+    }
+
     const url = await getReceiptPresignedUrl(
       payment.resiKey,
       payment.resiStorage,
@@ -77,14 +107,21 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    return NextResponse.json({
-      url,
-      filename: payment.resiFilename || 'resi',
-      mimeType: payment.resiMimeType || 'application/octet-stream',
-      size: payment.resiSize ?? 0,
-      storage: payment.resiStorage ?? 's3',
-      expiresInSeconds: 600,
-    });
+    return NextResponse.json(
+      {
+        url,
+        filename: payment.resiFilename || 'resi',
+        mimeType: payment.resiMimeType || 'application/octet-stream',
+        size: payment.resiSize ?? 0,
+        storage: payment.resiStorage ?? 's3',
+        expiresInSeconds: 600,
+      },
+      {
+        headers: {
+          'Cache-Control': 'private, no-store',
+        },
+      }
+    );
   } catch (error) {
     console.error('[API /api/payments/resi GET]', error);
     return NextResponse.json(

@@ -2,6 +2,11 @@ import { createNeonAuth } from '@neondatabase/auth/next/server';
 import { isNeonAuthConfigured } from '@/lib/db/config';
 import { getNeonSql } from '@/lib/db/neon';
 import { isGuestSession } from '@/lib/auth/guest';
+import {
+  checkReceiptOwnership,
+  GUEST_RECEIPT_DENIED_MESSAGE,
+  type ReceiptOwnershipTarget,
+} from '@/lib/auth/receipt-access';
 
 type NeonAuthInstance = ReturnType<typeof createNeonAuth>;
 
@@ -254,4 +259,69 @@ export async function requireAdminAccess(): Promise<{
   }
 
   return { allowed: true, user };
+}
+
+/**
+ * Validasi sesi untuk endpoint bukti resi:
+ * - Guest SELALU ditolak (403), baik saat Neon Auth aktif maupun mode fallback lokal.
+ * - Saat Neon Auth aktif, wajib memiliki akun login resmi (401 jika belum login).
+ */
+export async function requireReceiptSessionAccess(): Promise<{
+  allowed: boolean;
+  status?: 401 | 403;
+  isGuest?: boolean;
+  error?: string;
+  user: AuthSessionUser | null;
+}> {
+  if (!isNeonAuthConfigured()) {
+    if (await isGuestSession()) {
+      return {
+        allowed: false,
+        status: 403,
+        isGuest: true,
+        error: GUEST_RECEIPT_DENIED_MESSAGE,
+        user: null,
+      };
+    }
+    return { allowed: true, user: null };
+  }
+
+  const [user, guest] = await Promise.all([
+    getServerSessionUser(),
+    isGuestSession(),
+  ]);
+
+  if (!user) {
+    if (guest) {
+      return {
+        allowed: false,
+        status: 403,
+        isGuest: true,
+        error: GUEST_RECEIPT_DENIED_MESSAGE,
+        user: null,
+      };
+    }
+    return {
+      allowed: false,
+      status: 401,
+      error: 'Unauthorized. Silakan login terlebih dahulu untuk mengakses bukti resi.',
+      user: null,
+    };
+  }
+
+  return { allowed: true, user };
+}
+
+export function verifyPaymentReceiptOwnership(
+  user: AuthSessionUser | null,
+  payment: ReceiptOwnershipTarget
+): { allowed: boolean; error?: string } {
+  if (!user) {
+    return { allowed: true };
+  }
+  const decision = checkReceiptOwnership(user, payment);
+  return {
+    allowed: decision.allowed,
+    error: decision.reason,
+  };
 }
