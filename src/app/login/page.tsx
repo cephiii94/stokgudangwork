@@ -1,7 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
-import Link from 'next/link';
+import React, { useEffect, useState, useSyncExternalStore } from 'react';
 import { useRouter } from 'next/navigation';
 import { useQueryClient } from '@tanstack/react-query';
 import {
@@ -11,6 +10,8 @@ import {
   User,
   UserPlus,
   AtSign,
+  Eye,
+  ReceiptText,
 } from 'lucide-react';
 import { authClient } from '@/lib/auth/client';
 import { useToast } from '@/components/providers';
@@ -20,6 +21,7 @@ interface AuthStatusResponse {
   databaseConfigured: boolean;
   storageConfigured: boolean;
   hasUsers?: boolean;
+  isGuest?: boolean;
   user: { id: string; name: string; email: string } | null;
 }
 
@@ -32,6 +34,30 @@ function resolveSafeNextPath(): string {
   return '/';
 }
 
+function resolveGuestTargetPath(): string {
+  const nextPath = resolveSafeNextPath();
+  if (
+    nextPath === '/payment' ||
+    nextPath.startsWith('/payment?') ||
+    nextPath.startsWith('/api/payments/resi/')
+  ) {
+    return nextPath;
+  }
+  return '/payment';
+}
+
+function subscribeNoop() {
+  return () => {};
+}
+
+function getClientResiNextTarget(): boolean {
+  return resolveSafeNextPath().startsWith('/api/payments/resi/');
+}
+
+function getServerResiNextTarget(): boolean {
+  return false;
+}
+
 export default function LoginPage() {
   const router = useRouter();
   const queryClient = useQueryClient();
@@ -42,9 +68,15 @@ export default function LoginPage() {
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
+  const [guestLoading, setGuestLoading] = useState(false);
   const [statusLoading, setStatusLoading] = useState(true);
   const [authConfigured, setAuthConfigured] = useState(false);
   const [allowInitialSignup, setAllowInitialSignup] = useState(false);
+  const isResiNextTarget = useSyncExternalStore(
+    subscribeNoop,
+    getClientResiNextTarget,
+    getServerResiNextTarget
+  );
 
   useEffect(() => {
     let active = true;
@@ -141,6 +173,9 @@ export default function LoginPage() {
         showToast('Login berhasil!', 'success');
       }
 
+      // Pastikan sisa sesi guest dibersihkan saat login dengan akun resmi
+      await fetch('/api/auth/guest', { method: 'DELETE' }).catch(() => {});
+
       // Bersihkan seluruh cache React Query & muat ulang penuh agar user/role baru langsung aktif tanpa refresh manual
       queryClient.clear();
       window.location.assign(resolveSafeNextPath());
@@ -152,6 +187,42 @@ export default function LoginPage() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleGuestLogin = async () => {
+    setGuestLoading(true);
+    try {
+      const res = await fetch('/api/auth/guest', {
+        method: 'POST',
+        cache: 'no-store',
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error || 'Gagal mengaktifkan mode Guest.');
+      }
+      showToast('Masuk sebagai Guest (Read-Only).', 'success');
+      queryClient.clear();
+      const targetPath = resolveGuestTargetPath();
+      if (targetPath.startsWith('/api/')) {
+        window.location.assign(targetPath);
+      } else {
+        router.replace(targetPath);
+        router.refresh();
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Gagal masuk sebagai Guest.',
+        'error'
+      );
+      setGuestLoading(false);
+    }
+  };
+
+  const handleOpenDevDashboard = async () => {
+    await fetch('/api/auth/guest', { method: 'DELETE' }).catch(() => {});
+    queryClient.clear();
+    router.replace('/');
+    router.refresh();
   };
 
   return (
@@ -173,6 +244,17 @@ export default function LoginPage() {
           </p>
         </div>
 
+        {isResiNextTarget && (
+          <div className="mb-5 flex items-start gap-2.5 rounded-xl border border-blue-200 bg-blue-50/80 p-3.5 text-xs text-blue-900 dark:border-blue-900/60 dark:bg-blue-950/40 dark:text-blue-200">
+            <ReceiptText className="mt-0.5 h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+            <p className="leading-relaxed">
+              Anda membuka tautan <strong>bukti payment</strong>. Masuk dengan
+              akun Anda atau klik tombol <strong>Masuk sebagai Guest</strong> di
+              bawah untuk langsung melihat bukti secara read-only.
+            </p>
+          </div>
+        )}
+
         {!statusLoading && !authConfigured && (
           <div className="mb-5 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200">
             <p className="font-semibold">Neon Auth Belum Dikonfigurasi</p>
@@ -182,13 +264,14 @@ export default function LoginPage() {
               untuk mengaktifkan login. Saat ini Anda dapat langsung masuk ke
               dashboard mode lokal/bridge.
             </p>
-            <Link
-              href="/"
+            <button
+              type="button"
+              onClick={handleOpenDevDashboard}
               className="mt-2.5 inline-flex items-center gap-1.5 font-semibold text-amber-800 underline dark:text-amber-300"
             >
               <span>Buka Dashboard Sekarang</span>
               <ArrowRight className="h-3.5 w-3.5" />
-            </Link>
+            </button>
           </div>
         )}
 
@@ -282,7 +365,7 @@ export default function LoginPage() {
 
           <button
             type="submit"
-            disabled={loading || statusLoading || !authConfigured}
+            disabled={loading || guestLoading || statusLoading || !authConfigured}
             className="flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--brand-primary)] py-2.5 text-sm font-semibold text-white transition hover:bg-[var(--brand-primary-dark)] disabled:opacity-50"
           >
             {mode === 'register' && allowInitialSignup ? (
@@ -307,6 +390,41 @@ export default function LoginPage() {
             </p>
           )}
         </form>
+
+        {/* Tombol Guest (Read-Only) untuk user yang hanya ingin melihat bukti payment */}
+        <div className="mt-5">
+          <div className="mb-4 flex items-center gap-3">
+            <div className="h-px flex-1 bg-[var(--border-color)]" />
+            <span className="text-[11px] font-medium text-[var(--text-muted)]">
+              atau
+            </span>
+            <div className="h-px flex-1 bg-[var(--border-color)]" />
+          </div>
+
+          <button
+            type="button"
+            onClick={handleGuestLogin}
+            disabled={loading || guestLoading || statusLoading}
+            className="flex w-full items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-4 py-2.5 text-sm font-semibold text-[var(--text-primary)] transition hover:border-[var(--brand-primary)] hover:bg-[var(--brand-primary)]/5 hover:text-[var(--brand-primary)] disabled:opacity-50"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Eye className="h-4 w-4 shrink-0 text-[var(--brand-primary)]" />
+              <span>
+                {guestLoading
+                  ? 'Membuka Mode Guest...'
+                  : 'Masuk sebagai Guest'}
+              </span>
+            </span>
+            <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">
+              Read-Only
+            </span>
+          </button>
+
+          <p className="mt-2 text-center text-[11px] leading-relaxed text-[var(--text-muted)]">
+            Hanya ingin melihat <strong>bukti payment</strong> tanpa login?
+            Gunakan mode Guest (akses baca saja).
+          </p>
+        </div>
       </div>
     </div>
   );

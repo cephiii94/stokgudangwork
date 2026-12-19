@@ -5,6 +5,7 @@ import {
   readLocalReceiptFile,
 } from '@/lib/storage/s3';
 import { getServerSessionUser } from '@/lib/auth/server';
+import { isGuestSession } from '@/lib/auth/guest';
 import { isNeonAuthConfigured } from '@/lib/db/config';
 
 export const dynamic = 'force-dynamic';
@@ -12,8 +13,11 @@ export const dynamic = 'force-dynamic';
 export async function GET(request: NextRequest) {
   try {
     if (isNeonAuthConfigured()) {
-      const user = await getServerSessionUser();
-      if (!user) {
+      const [user, guest] = await Promise.all([
+        getServerSessionUser(),
+        isGuestSession(),
+      ]);
+      if (!user && !guest) {
         return NextResponse.json(
           { error: 'Unauthorized. Silakan login untuk melihat resi.' },
           { status: 401 }

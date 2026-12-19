@@ -1,6 +1,7 @@
 import { createNeonAuth } from '@neondatabase/auth/next/server';
 import { isNeonAuthConfigured } from '@/lib/db/config';
 import { getNeonSql } from '@/lib/db/neon';
+import { isGuestSession } from '@/lib/auth/guest';
 
 type NeonAuthInstance = ReturnType<typeof createNeonAuth>;
 
@@ -212,11 +213,29 @@ export async function requireAdminAccess(): Promise<{
   user: AuthSessionUser | null;
 }> {
   if (!isNeonAuthConfigured()) {
+    if (await isGuestSession()) {
+      return {
+        allowed: false,
+        status: 403,
+        error:
+          'Mode Guest bersifat read-only. Halaman/API ini hanya untuk Admin.',
+        user: null,
+      };
+    }
     return { allowed: true, user: null };
   }
 
   const user = await getServerSessionUser();
   if (!user) {
+    if (await isGuestSession()) {
+      return {
+        allowed: false,
+        status: 403,
+        error:
+          'Mode Guest bersifat read-only. Halaman/API ini hanya untuk Admin.',
+        user: null,
+      };
+    }
     return {
       allowed: false,
       status: 401,

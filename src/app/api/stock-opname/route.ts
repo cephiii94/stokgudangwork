@@ -5,6 +5,7 @@ import {
   saveStockOpname,
 } from '@/lib/data/stock-service';
 import { getServerSessionUser } from '@/lib/auth/server';
+import { isGuestSession } from '@/lib/auth/guest';
 import { isNeonAuthConfigured } from '@/lib/db/config';
 import type { StockOpnameItem } from '@/types/stock';
 
@@ -12,6 +13,26 @@ export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
   try {
+    const [user, guest] = await Promise.all([
+      isNeonAuthConfigured() ? getServerSessionUser() : Promise.resolve(null),
+      isGuestSession(),
+    ]);
+    if (!user && guest) {
+      return NextResponse.json(
+        {
+          error:
+            'Mode Guest bersifat read-only dan hanya dapat mengakses halaman bukti payment.',
+        },
+        { status: 403 }
+      );
+    }
+    if (isNeonAuthConfigured() && !user) {
+      return NextResponse.json(
+        { error: 'Unauthorized. Silakan login terlebih dahulu.' },
+        { status: 401 }
+      );
+    }
+
     const { searchParams } = new URL(request.url);
     const date = searchParams.get('date') || undefined;
     const location = searchParams.get('location') || undefined;
@@ -29,7 +50,19 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const user = isNeonAuthConfigured() ? await getServerSessionUser() : null;
+    const [user, guest] = await Promise.all([
+      isNeonAuthConfigured() ? getServerSessionUser() : Promise.resolve(null),
+      isGuestSession(),
+    ]);
+    if (!user && guest) {
+      return NextResponse.json(
+        {
+          error:
+            'Mode Guest bersifat read-only. Silakan login terlebih dahulu.',
+        },
+        { status: 403 }
+      );
+    }
     if (isNeonAuthConfigured() && !user) {
       return NextResponse.json(
         { error: 'Unauthorized. Silakan login terlebih dahulu.' },
@@ -91,14 +124,24 @@ export async function POST(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   try {
-    if (isNeonAuthConfigured()) {
-      const user = await getServerSessionUser();
-      if (!user) {
-        return NextResponse.json(
-          { error: 'Unauthorized. Silakan login terlebih dahulu.' },
-          { status: 401 }
-        );
-      }
+    const [user, guest] = await Promise.all([
+      isNeonAuthConfigured() ? getServerSessionUser() : Promise.resolve(null),
+      isGuestSession(),
+    ]);
+    if (!user && guest) {
+      return NextResponse.json(
+        {
+          error:
+            'Mode Guest bersifat read-only. Silakan login terlebih dahulu.',
+        },
+        { status: 403 }
+      );
+    }
+    if (isNeonAuthConfigured() && !user) {
+      return NextResponse.json(
+        { error: 'Unauthorized. Silakan login terlebih dahulu.' },
+        { status: 401 }
+      );
     }
 
     const { searchParams } = new URL(request.url);

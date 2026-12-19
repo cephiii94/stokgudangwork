@@ -6,6 +6,7 @@ import {
   streamReceiptFromStorage,
 } from '@/lib/storage/s3';
 import { getServerSessionUser } from '@/lib/auth/server';
+import { isGuestSession } from '@/lib/auth/guest';
 import { isNeonAuthConfigured } from '@/lib/db/config';
 
 export const dynamic = 'force-dynamic';
@@ -56,8 +57,11 @@ export async function GET(
     const downloadMode = searchParams.get('download') === '1';
 
     if (isNeonAuthConfigured()) {
-      const user = await getServerSessionUser();
-      if (!user) {
+      const [user, guest] = await Promise.all([
+        getServerSessionUser(),
+        isGuestSession(),
+      ]);
+      if (!user && !guest) {
         if (streamMode) {
           return NextResponse.json(
             { error: 'Unauthorized. Silakan login untuk mengunduh resi.' },

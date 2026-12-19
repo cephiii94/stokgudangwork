@@ -10,6 +10,7 @@ import {
 import { touchExcelUploadStats } from '@/lib/data/excel-file-service';
 import { uploadReceiptToStorage } from '@/lib/storage/s3';
 import { getServerSessionUser, requireAdminAccess } from '@/lib/auth/server';
+import { isGuestSession } from '@/lib/auth/guest';
 import { isNeonAuthConfigured } from '@/lib/db/config';
 import type { PaymentStatus } from '@/types/stock';
 
@@ -18,8 +19,11 @@ export const dynamic = 'force-dynamic';
 export async function GET(request: NextRequest) {
   try {
     if (isNeonAuthConfigured()) {
-      const user = await getServerSessionUser();
-      if (!user) {
+      const [user, guest] = await Promise.all([
+        getServerSessionUser(),
+        isGuestSession(),
+      ]);
+      if (!user && !guest) {
         return NextResponse.json(
           { error: 'Unauthorized. Silakan login terlebih dahulu.' },
           { status: 401 }
@@ -55,7 +59,19 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const user = isNeonAuthConfigured() ? await getServerSessionUser() : null;
+    const [user, guest] = await Promise.all([
+      isNeonAuthConfigured() ? getServerSessionUser() : Promise.resolve(null),
+      isGuestSession(),
+    ]);
+    if (!user && guest) {
+      return NextResponse.json(
+        {
+          error:
+            'Mode Guest bersifat read-only. Silakan login untuk mengunggah atau mengubah data payment.',
+        },
+        { status: 403 }
+      );
+    }
     if (isNeonAuthConfigured() && !user) {
       return NextResponse.json(
         { error: 'Unauthorized. Silakan login terlebih dahulu.' },

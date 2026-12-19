@@ -2,6 +2,8 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   Plus,
   Filter,
@@ -27,6 +29,7 @@ import {
   ChevronDown,
   ChevronRight,
   Layers,
+  LogIn,
 } from 'lucide-react';
 import { AppShell } from '@/components/app-shell';
 import { ActionMenu } from '@/components/ui/action-menu';
@@ -183,12 +186,23 @@ function isSameFilterValue(
 }
 
 export default function PaymentPage() {
+  const router = useRouter();
+  const queryClient = useQueryClient();
   const { showToast } = useToast();
   const confirm = useConfirm();
-  const { data: stockData } = useStockDataset();
   const { data: authStatus } = useAuthStatus();
-  const isAdmin =
-    !authStatus?.authConfigured || authStatus?.user?.role === 'admin';
+  const isGuest = Boolean(authStatus?.isGuest && !authStatus?.user);
+  const isAdmin = Boolean(
+    authStatus &&
+      !isGuest &&
+      (!authStatus.authConfigured || authStatus.user?.role === 'admin')
+  );
+  const canUploadResi = Boolean(
+    authStatus &&
+      !isGuest &&
+      (!authStatus.authConfigured || Boolean(authStatus.user))
+  );
+  const { data: stockData } = useStockDataset(isAdmin);
 
   const [filterMonth, setFilterMonth] = useState('All');
   const [filterDate, setFilterDate] = useState('');
@@ -204,6 +218,8 @@ export default function PaymentPage() {
     data: paymentData,
     isLoading,
     isFetching,
+    isError: isPaymentsError,
+    error: paymentsError,
     refetch: refetchPayments,
   } = usePayments({});
 
@@ -787,6 +803,7 @@ export default function PaymentPage() {
     canvasserId?: string;
     canvasserName?: string;
   }) => {
+    if (!isAdmin) return;
     setEditingRecord(null);
     setDate(preset?.date || new Date().toISOString().slice(0, 10));
     setSpv(preset?.spv ?? spvOptions[0] ?? '');
@@ -806,6 +823,7 @@ export default function PaymentPage() {
   };
 
   const openEditModal = (rec: PaymentRecord) => {
+    if (!isAdmin) return;
     setEditingRecord(rec);
     setDate(rec.date);
     setSpv(rec.spv || '');
@@ -825,6 +843,7 @@ export default function PaymentPage() {
   };
 
   const openQuickResiModal = (group: PaymentDateGroup) => {
+    if (!canUploadResi) return;
     setQuickResiGroup(group);
     setQuickResiFile(null);
     setQuickSenderName(group.senderName || '');
@@ -985,6 +1004,7 @@ export default function PaymentPage() {
   };
 
   const handleDelete = async (rec: PaymentRecord) => {
+    if (!isAdmin) return;
     const ok = await confirm({
       title: 'Hapus Data Payment?',
       description: `Transaksi milik ${rec.canvasserName} (${
@@ -1011,15 +1031,63 @@ export default function PaymentPage() {
     }
   };
 
+  const handleExitGuest = async () => {
+    try {
+      await fetch('/api/auth/guest', { method: 'DELETE' });
+    } catch {
+      // ignore
+    }
+    queryClient.clear();
+    router.replace('/login');
+    router.refresh();
+  };
+
   return (
     <AppShell
-      title="Payment & Upload Resi"
-      subtitle={`Monitoring tagihan payment per canvasser & upload bukti resi ke Object Storage cloudra.id (${
-        paymentData?.storage === 'neon'
-          ? 'Database Neon Aktif'
-          : 'Database Fallback Lokal'
-      })`}
+      title={isGuest ? 'Bukti Payment' : 'Payment & Upload Resi'}
+      subtitle={
+        isGuest
+          ? 'Mode Guest (Read-Only) — Lihat rincian tagihan dan bukti resi payment'
+          : `Monitoring tagihan payment per canvasser & upload bukti resi ke Object Storage cloudra.id (${
+              paymentData?.storage === 'neon'
+                ? 'Database Neon Aktif'
+                : 'Database Fallback Lokal'
+            })`
+      }
     >
+      {/* Banner Info Mode Guest (Read-Only) */}
+      {isGuest && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-blue-200/80 bg-blue-50/70 px-4 py-3 text-xs dark:border-blue-900/60 dark:bg-blue-950/35 md:mb-5">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--brand-primary)]/15 text-[var(--brand-primary)]">
+              <Eye className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="font-semibold text-[var(--text-primary)]">
+                  Mode Guest
+                </p>
+                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300">
+                  Read-Only
+                </span>
+              </div>
+              <p className="mt-0.5 leading-relaxed text-[var(--text-secondary)]">
+                Anda masuk tanpa akun khusus untuk melihat data &amp; bukti
+                payment. Untuk upload resi atau akses menu stok lainnya, silakan
+                login dengan akun Anda.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleExitGuest}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-[var(--brand-primary-dark)]"
+          >
+            <LogIn className="h-3.5 w-3.5" />
+            <span>Login Akun</span>
+          </button>
+        </div>
+      )}
       {/* Storage Status & Shortcut Admin Banner */}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs md:mb-5 md:px-4 md:py-3">
         <div className="flex items-center gap-2">
@@ -1582,6 +1650,21 @@ export default function PaymentPage() {
           <div className="surface-card py-10 text-center text-xs text-[var(--text-muted)]">
             Memuat data payment...
           </div>
+        ) : isPaymentsError ? (
+          <div className="surface-card space-y-2 px-5 py-10 text-center text-xs text-rose-600 dark:text-rose-400">
+            <p>
+              {paymentsError instanceof Error
+                ? paymentsError.message
+                : 'Gagal memuat data payment.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => void refetchPayments()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)]"
+            >
+              Coba Lagi
+            </button>
+          </div>
         ) : groupedPayments.length === 0 ? (
           <div className="surface-card px-5 py-10 text-center text-xs text-[var(--text-muted)]">
             {isAdmin ? (
@@ -1739,18 +1822,22 @@ export default function PaymentPage() {
                         )}
                         <span>Lihat Resi</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => openQuickResiModal(group)}
-                        className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] py-2.5 text-xs font-semibold text-[var(--text-primary)] active:scale-[0.99]"
-                      >
-                        <UploadCloud className="h-4 w-4 text-[var(--brand-primary)]" />
-                        <span>
-                          {group.isPartialUpload ? 'Lengkapi Resi' : 'Ganti Resi'}
-                        </span>
-                      </button>
+                      {canUploadResi && (
+                        <button
+                          type="button"
+                          onClick={() => openQuickResiModal(group)}
+                          className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] py-2.5 text-xs font-semibold text-[var(--text-primary)] active:scale-[0.99]"
+                        >
+                          <UploadCloud className="h-4 w-4 text-[var(--brand-primary)]" />
+                          <span>
+                            {group.isPartialUpload
+                              ? 'Lengkapi Resi'
+                              : 'Ganti Resi'}
+                          </span>
+                        </button>
+                      )}
                     </>
-                  ) : (
+                  ) : canUploadResi ? (
                     <button
                       type="button"
                       onClick={() => openQuickResiModal(group)}
@@ -1759,6 +1846,11 @@ export default function PaymentPage() {
                       <UploadCloud className="h-4 w-4" />
                       <span>Upload Bukti Resi</span>
                     </button>
+                  ) : (
+                    <div className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-amber-200/80 bg-amber-50/60 py-2 text-xs font-medium text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
+                      <Clock className="h-3.5 w-3.5" />
+                      <span>Belum Ada Bukti Resi</span>
+                    </div>
                   )}
                 </div>
               </article>
@@ -1816,6 +1908,17 @@ export default function PaymentPage() {
                     className="px-5 py-10 text-center text-sm text-[var(--text-muted)]"
                   >
                     Memuat data payment...
+                  </td>
+                </tr>
+              ) : isPaymentsError ? (
+                <tr>
+                  <td
+                    colSpan={8}
+                    className="px-5 py-10 text-center text-sm text-rose-600 dark:text-rose-400"
+                  >
+                    {paymentsError instanceof Error
+                      ? paymentsError.message
+                      : 'Gagal memuat data payment.'}
                   </td>
                 </tr>
               ) : groupedPayments.length === 0 ? (
@@ -1909,7 +2012,7 @@ export default function PaymentPage() {
                                 : 'Lihat Resi'}
                             </span>
                           </button>
-                        ) : (
+                        ) : canUploadResi ? (
                           <button
                             type="button"
                             onClick={() => openQuickResiModal(group)}
@@ -1919,6 +2022,11 @@ export default function PaymentPage() {
                             <UploadCloud className="h-3.5 w-3.5" />
                             <span>Upload</span>
                           </button>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-1 text-[11px] font-semibold text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
+                            <Clock className="h-3 w-3" />
+                            <span>Belum Upload</span>
+                          </span>
                         )}
                       </td>
                       <td
@@ -1936,17 +2044,39 @@ export default function PaymentPage() {
                                 onClick: () =>
                                   setDetailGroupKey(group.groupKey),
                               },
-                              {
-                                id: 'upload-or-replace',
-                                label: resiRec
-                                  ? group.isPartialUpload
-                                    ? 'Lengkapi Resi'
-                                    : 'Ganti Resi'
-                                  : 'Upload Bukti Resi',
-                                icon: <UploadCloud className="h-3.5 w-3.5" />,
-                                variant: 'primary',
-                                onClick: () => openQuickResiModal(group),
-                              },
+                              ...(!canUploadResi && resiRec
+                                ? [
+                                    {
+                                      id: 'view-resi',
+                                      label: 'Lihat Bukti Resi',
+                                      icon: isPdf ? (
+                                        <FileText className="h-3.5 w-3.5" />
+                                      ) : (
+                                        <ImageIcon className="h-3.5 w-3.5" />
+                                      ),
+                                      variant: 'primary' as const,
+                                      onClick: () =>
+                                        handleOpenPreview(resiRec, group),
+                                    },
+                                  ]
+                                : []),
+                              ...(canUploadResi
+                                ? [
+                                    {
+                                      id: 'upload-or-replace',
+                                      label: resiRec
+                                        ? group.isPartialUpload
+                                          ? 'Lengkapi Resi'
+                                          : 'Ganti Resi'
+                                        : 'Upload Bukti Resi',
+                                      icon: (
+                                        <UploadCloud className="h-3.5 w-3.5" />
+                                      ),
+                                      variant: 'primary' as const,
+                                      onClick: () => openQuickResiModal(group),
+                                    },
+                                  ]
+                                : []),
                             ]}
                           />
                         </div>
@@ -2134,23 +2264,25 @@ export default function PaymentPage() {
                     <span>Lihat Resi</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => openQuickResiModal(detailGroup)}
-                  className={cn(
-                    'inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition',
-                    detailGroup.status === 'sudah_upload'
-                      ? 'border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--brand-primary)]'
-                      : 'bg-[var(--brand-primary)] text-white hover:bg-[var(--brand-primary-dark)]'
-                  )}
-                >
-                  <UploadCloud className="h-3.5 w-3.5" />
-                  <span>
-                    {detailGroup.status === 'sudah_upload'
-                      ? 'Ganti Resi Tanggal Ini'
-                      : 'Upload Resi Tanggal Ini'}
-                  </span>
-                </button>
+                {canUploadResi && (
+                  <button
+                    type="button"
+                    onClick={() => openQuickResiModal(detailGroup)}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition',
+                      detailGroup.status === 'sudah_upload'
+                        ? 'border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--brand-primary)]'
+                        : 'bg-[var(--brand-primary)] text-white hover:bg-[var(--brand-primary-dark)]'
+                    )}
+                  >
+                    <UploadCloud className="h-3.5 w-3.5" />
+                    <span>
+                      {detailGroup.status === 'sudah_upload'
+                        ? 'Ganti Resi Tanggal Ini'
+                        : 'Upload Resi Tanggal Ini'}
+                    </span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -2300,6 +2432,7 @@ export default function PaymentPage() {
       </Modal>
 
       {/* Modal Quick Upload Resi (1 resi untuk seluruh produk di tanggal tsb) */}
+      {canUploadResi && (
       <Modal
         open={Boolean(quickResiGroup)}
         onClose={() => {
@@ -2542,8 +2675,10 @@ export default function PaymentPage() {
           </div>
         </form>
       </Modal>
+      )}
 
       {/* Modal Tambah / Edit Payment Lengkap */}
+      {isAdmin && (
       <Modal
         open={formOpen}
         onClose={() => setFormOpen(false)}
@@ -2846,6 +2981,7 @@ export default function PaymentPage() {
           </div>
         </form>
       </Modal>
+      )}
 
       {/* Modal Preview File Resi */}
       <Modal

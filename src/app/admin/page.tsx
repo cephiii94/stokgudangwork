@@ -157,8 +157,12 @@ export default function AdminDataPage() {
   const queryClient = useQueryClient();
 
   const { data: authStatus, isLoading: authLoading } = useAuthStatus();
-  const isAdmin =
-    !authStatus?.authConfigured || authStatus?.user?.role === 'admin';
+  const isGuest = Boolean(authStatus?.isGuest && !authStatus?.user);
+  const isAdmin = Boolean(
+    authStatus &&
+      !isGuest &&
+      (!authStatus.authConfigured || authStatus.user?.role === 'admin')
+  );
 
   const {
     data: stockData,
