@@ -1,12 +1,11 @@
-import { cookies } from 'next/headers';
 import { createNeonAuth } from '@neondatabase/auth/next/server';
 import { isNeonAuthConfigured } from '@/lib/db/config';
 import { getNeonSql } from '@/lib/db/neon';
+import { isGuestSession } from '@/lib/auth/guest';
 import {
-  GUEST_SESSION_COOKIE_NAME,
-  GUEST_SESSION_USER_ID,
-  verifyGuestSessionToken,
-} from '@/lib/auth/guest-session';
+  checkReceiptOwnership,
+  type ReceiptOwnershipTarget,
+} from '@/lib/auth/receipt-access';
 
 type NeonAuthInstance = ReturnType<typeof createNeonAuth>;
 
@@ -158,37 +157,14 @@ export async function resolveEmailByIdentifier(
   return usernameToInternalEmail(cleanUsername);
 }
 
-async function getGuestSessionFallback(): Promise<AuthSessionUser | null> {
-  try {
-    const cookieStore = await cookies();
-    const token = cookieStore.get(GUEST_SESSION_COOKIE_NAME)?.value;
-    if (!verifyGuestSessionToken(token)) return null;
-    return {
-      id: GUEST_SESSION_USER_ID,
-      username: 'guest',
-      email: 'guest@ppu.id',
-      name: 'Guest',
-      role: 'guest',
-      spvName: null,
-      canvasserName: null,
-    };
-  } catch {
-    return null;
-  }
-}
-
 export async function getServerSessionUser(): Promise<AuthSessionUser | null> {
   const auth = getNeonAuth();
-  if (!auth) {
-    return await getGuestSessionFallback();
-  }
+  if (!auth) return null;
 
   try {
     const result = await auth.getSession();
     const user = result?.data?.user;
-    if (!user?.id) {
-      return await getGuestSessionFallback();
-    }
+    if (!user?.id) return null;
 
     const email = user.email ?? '';
     const fallbackName =
@@ -249,7 +225,7 @@ export async function getServerSessionUser(): Promise<AuthSessionUser | null> {
     };
   } catch (err) {
     console.error('[Neon Auth getSession error]', err);
-    return await getGuestSessionFallback();
+    return null;
   }
 }
 
@@ -259,21 +235,30 @@ export async function requireAdminAccess(): Promise<{
   error?: string;
   user: AuthSessionUser | null;
 }> {
-  const user = await getServerSessionUser();
-
   if (!isNeonAuthConfigured()) {
-    if (user?.role === 'guest') {
+    if (await isGuestSession()) {
       return {
         allowed: false,
         status: 403,
-        error: 'Akses ditolak. Halaman/API ini hanya untuk Admin.',
-        user,
+        error:
+          'Mode Guest bersifat read-only. Halaman/API ini hanya untuk Admin.',
+        user: null,
       };
     }
     return { allowed: true, user: null };
   }
 
+  const user = await getServerSessionUser();
   if (!user) {
+    if (await isGuestSession()) {
+      return {
+        allowed: false,
+        status: 403,
+        error:
+          'Mode Guest bersifat read-only. Halaman/API ini hanya untuk Admin.',
+        user: null,
+      };
+    }
     return {
       allowed: false,
       status: 401,
@@ -292,4 +277,60 @@ export async function requireAdminAccess(): Promise<{
   }
 
   return { allowed: true, user };
+}
+
+/**
+ * Validasi sesi untuk endpoint bukti resi:
+ * - Guest (mode Guest maupun akun role guest) diizinkan melihat/mengunduh bukti resi secara read-only.
+ * - Saat Neon Auth aktif, wajib memiliki akun login atau sesi Guest aktif (401 jika belum masuk).
+ */
+export async function requireReceiptSessionAccess(): Promise<{
+  allowed: boolean;
+  status?: 401 | 403;
+  isGuest?: boolean;
+  error?: string;
+  user: AuthSessionUser | null;
+}> {
+  if (!isNeonAuthConfigured()) {
+    const guest = await isGuestSession();
+    return { allowed: true, isGuest: guest, user: null };
+  }
+
+  const [user, guest] = await Promise.all([
+    getServerSessionUser(),
+    isGuestSession(),
+  ]);
+
+  if (!user) {
+    if (guest) {
+      return {
+        allowed: true,
+        isGuest: true,
+        user: null,
+      };
+    }
+    return {
+      allowed: false,
+      status: 401,
+      error:
+        'Unauthorized. Silakan login atau masuk sebagai Guest terlebih dahulu untuk mengakses bukti resi.',
+      user: null,
+    };
+  }
+
+  return { allowed: true, isGuest: user.role === 'guest', user };
+}
+
+export function verifyPaymentReceiptOwnership(
+  user: AuthSessionUser | null,
+  payment: ReceiptOwnershipTarget
+): { allowed: boolean; error?: string } {
+  if (!user) {
+    return { allowed: true };
+  }
+  const decision = checkReceiptOwnership(user, payment);
+  return {
+    allowed: decision.allowed,
+    error: decision.reason,
+  };
 }

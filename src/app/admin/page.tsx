@@ -28,6 +28,7 @@ import {
   Pencil,
   Plus,
   FilePenLine,
+  Loader2,
 } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { AppShell } from '@/components/app-shell';
@@ -59,6 +60,7 @@ import {
   useStockOpnames,
 } from '@/hooks/use-stock';
 import {
+  buildPaymentRowFingerprint,
   downloadExcelTemplate,
   downloadPaymentExcelTemplate,
   exportAllDataToExcel,
@@ -77,6 +79,7 @@ import type {
   StockOpnameRecord,
   SyncMode,
   SyncPayload,
+  SyncPaymentRawItem,
 } from '@/types/stock';
 
 type AdminTab =
@@ -157,9 +160,15 @@ export default function AdminDataPage() {
   const queryClient = useQueryClient();
 
   const { data: authStatus, isLoading: authLoading } = useAuthStatus();
-  const isAdmin =
-    (!authStatus?.authConfigured && authStatus?.user?.role !== 'guest') ||
-    authStatus?.user?.role === 'admin';
+  const isGuest = Boolean(
+    (authStatus?.isGuest && !authStatus?.user) ||
+      authStatus?.user?.role === 'guest'
+  );
+  const isAdmin = Boolean(
+    authStatus &&
+      !isGuest &&
+      (!authStatus.authConfigured || authStatus.user?.role === 'admin')
+  );
 
   const {
     data: stockData,
@@ -224,6 +233,10 @@ export default function AdminDataPage() {
   const [stagedPayload, setStagedPayload] = useState<SyncPayload | null>(null);
   const [stagedFileName, setStagedFileName] = useState('');
   const [stagedFileSize, setStagedFileSize] = useState(0);
+  const [parsingFile, setParsingFile] = useState(false);
+  const [parsingFileName, setParsingFileName] = useState('');
+  const [parseError, setParseError] = useState<string | null>(null);
+  const [skipCrossFileDuplicates, setSkipCrossFileDuplicates] = useState(true);
   const [syncMode, setSyncMode] = useState<SyncMode>('upsert');
   const [submitting, setSubmitting] = useState(false);
   const [logSearchQuery, setLogSearchQuery] = useState('');
@@ -255,6 +268,113 @@ export default function AdminDataPage() {
     if (!key) return null;
     return excelFiles.find((f) => f.fileKey === key) ?? null;
   }, [excelFiles, stagedFileName]);
+
+  const crossFileDuplicateAnalysis = useMemo(() => {
+    const incomingPayments = stagedPayload?.payments ?? [];
+    if (incomingPayments.length === 0) {
+      return {
+        duplicateCount: 0,
+        duplicateIndices: new Set<number>(),
+        duplicateSamples: [] as Array<{
+          index: number;
+          row: SyncPaymentRawItem;
+          matchedFiles: string[];
+        }>,
+        conflictingFileNames: [] as string[],
+        uniqueRows: incomingPayments,
+      };
+    }
+
+    // Bandingkan hanya terhadap data Payment dari FILE LAIN
+    // (upload ulang dengan nama file sama menggunakan mode Rewrite sehingga bukan duplikat lintas file)
+    const poolByFingerprint = new Map<
+      string,
+      { remaining: number; fileNames: Set<string> }
+    >();
+    for (const p of payments) {
+      if (
+        existingMatchingFile &&
+        p.sourceFileId &&
+        p.sourceFileId === existingMatchingFile.id
+      ) {
+        continue;
+      }
+      const fp = buildPaymentRowFingerprint({
+        date: p.date,
+        canvasserId: p.canvasserId,
+        canvasserName: p.canvasserName,
+        productId: p.productId,
+        productName: p.productName,
+        totalProduct: p.totalProduct,
+        nominal: p.nominal,
+      });
+      const label = p.sourceFileName?.trim() || 'Data Existing';
+      const existingEntry = poolByFingerprint.get(fp);
+      if (existingEntry) {
+        existingEntry.remaining += 1;
+        existingEntry.fileNames.add(label);
+      } else {
+        poolByFingerprint.set(fp, {
+          remaining: 1,
+          fileNames: new Set([label]),
+        });
+      }
+    }
+
+    const duplicateIndices = new Set<number>();
+    const duplicateSamples: Array<{
+      index: number;
+      row: SyncPaymentRawItem;
+      matchedFiles: string[];
+    }> = [];
+    const conflictingFileSet = new Set<string>();
+    const uniqueRows: SyncPaymentRawItem[] = [];
+
+    incomingPayments.forEach((row, idx) => {
+      const fp = buildPaymentRowFingerprint(row);
+      const entry = poolByFingerprint.get(fp);
+      if (entry && entry.remaining > 0) {
+        entry.remaining -= 1;
+        duplicateIndices.add(idx);
+        const matchedFiles = Array.from(entry.fileNames);
+        matchedFiles.forEach((f) => conflictingFileSet.add(f));
+        if (duplicateSamples.length < 5) {
+          duplicateSamples.push({ index: idx, row, matchedFiles });
+        }
+      } else {
+        uniqueRows.push(row);
+      }
+    });
+
+    return {
+      duplicateCount: duplicateIndices.size,
+      duplicateIndices,
+      duplicateSamples,
+      conflictingFileNames: Array.from(conflictingFileSet),
+      uniqueRows,
+    };
+  }, [stagedPayload, payments, existingMatchingFile]);
+
+  const effectivePaymentsToSync = useMemo(() => {
+    const incoming = stagedPayload?.payments ?? [];
+    if (
+      skipCrossFileDuplicates &&
+      crossFileDuplicateAnalysis.duplicateCount > 0
+    ) {
+      return crossFileDuplicateAnalysis.uniqueRows;
+    }
+    return incoming;
+  }, [stagedPayload, skipCrossFileDuplicates, crossFileDuplicateAnalysis]);
+
+  const effectiveTotalRowsToSync = useMemo(() => {
+    if (!stagedPayload) return 0;
+    return (
+      stagedPayload.gudang.length +
+      stagedPayload.canvasserItems.length +
+      effectivePaymentsToSync.length +
+      (stagedPayload.opnameItems?.length ?? 0)
+    );
+  }, [stagedPayload, effectivePaymentsToSync]);
 
   const selectedFileRecord = useMemo(
     () => excelFiles.find((f) => f.id === selectedFileId) ?? null,
@@ -729,7 +849,23 @@ export default function AdminDataPage() {
     e.target.value = '';
     if (!file) return;
 
+    setParsingFile(true);
+    setParsingFileName(file.name);
+    setParseError(null);
+    setStagedPayload(null);
+    setStagedFileName('');
+    setStagedFileSize(0);
+
     try {
+      // Beri browser kesempatan merender indikator loading sebelum parsing sheet besar
+      await new Promise<void>((resolve) => {
+        if (typeof window !== 'undefined' && window.requestAnimationFrame) {
+          window.requestAnimationFrame(() => setTimeout(resolve, 0));
+        } else {
+          setTimeout(resolve, 0);
+        }
+      });
+
       const payload = await parseExcelOrCsvFile(file, 'auto');
       const totalRows =
         payload.gudang.length +
@@ -738,16 +874,17 @@ export default function AdminDataPage() {
         (payload.opnameItems?.length ?? 0);
 
       if (totalRows === 0) {
-        showToast(
-          'Tidak ada baris valid yang terbaca. Pastikan header kolom Excel sesuai template.',
-          'warning'
-        );
+        const msg =
+          'Tidak ada baris valid yang terbaca. Pastikan header kolom Excel sesuai template.';
+        setParseError(msg);
+        showToast(msg, 'warning');
         return;
       }
 
       setStagedPayload(payload);
       setStagedFileName(file.name);
       setStagedFileSize(file.size);
+      setSkipCrossFileDuplicates(true);
       const catBadge =
         CATEGORY_BADGE_MAP[payload.detectedCategory ?? 'master']?.label ??
         'EXCEL';
@@ -756,15 +893,26 @@ export default function AdminDataPage() {
         'info'
       );
     } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : 'Gagal membaca file Excel/CSV.',
-        'error'
-      );
+      const msg =
+        err instanceof Error ? err.message : 'Gagal membaca file Excel/CSV.';
+      setParseError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setParsingFile(false);
+      setParsingFileName('');
     }
   };
 
   const handleCommitSync = async () => {
     if (!stagedPayload) return;
+
+    if (effectiveTotalRowsToSync === 0) {
+      showToast(
+        'Tidak ada baris baru untuk disimpan karena semua baris sudah ada di file lain.',
+        'warning'
+      );
+      return;
+    }
 
     if (syncMode === 'replace') {
       const ok = await confirm({
@@ -780,6 +928,11 @@ export default function AdminDataPage() {
       if (!ok) return;
     }
 
+    const skippedDuplicates =
+      skipCrossFileDuplicates && crossFileDuplicateAnalysis.duplicateCount > 0
+        ? crossFileDuplicateAnalysis.duplicateCount
+        : 0;
+
     setSubmitting(true);
     try {
       const res = await fetch('/api/sync/import', {
@@ -787,6 +940,7 @@ export default function AdminDataPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...stagedPayload,
+          payments: effectivePaymentsToSync,
           mode: syncMode,
           fileName: stagedFileName,
           fileSize: stagedFileSize,
@@ -795,10 +949,17 @@ export default function AdminDataPage() {
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Gagal menyimpan data Excel.');
 
-      showToast(json.message || 'Data berhasil diperbarui!', 'success');
+      const baseMsg = json.message || 'Data berhasil diperbarui!';
+      showToast(
+        skippedDuplicates > 0
+          ? `${baseMsg} (${skippedDuplicates} baris duplikat lintas file dilewati).`
+          : baseMsg,
+        'success'
+      );
       setStagedPayload(null);
       setStagedFileName('');
       setStagedFileSize(0);
+      setParseError(null);
 
       // Refresh semua modul secara otomatis
       await Promise.all([
@@ -1210,23 +1371,59 @@ export default function AdminDataPage() {
             </div>
           </div>
 
-          <label className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[var(--border-color)] bg-[var(--bg-page)] px-4 py-6 text-center transition hover:border-[var(--brand-primary)] md:px-6 md:py-7">
-            <UploadCloud className="mb-2 h-8 w-8 text-[var(--brand-primary)]" />
+          <label
+            className={cn(
+              'flex flex-col items-center justify-center rounded-2xl border-2 border-dashed bg-[var(--bg-page)] px-4 py-6 text-center transition md:px-6 md:py-7',
+              parsingFile || submitting
+                ? 'cursor-wait border-[var(--brand-primary)]/60 opacity-85'
+                : 'cursor-pointer border-[var(--border-color)] hover:border-[var(--brand-primary)]'
+            )}
+          >
+            {parsingFile ? (
+              <Loader2 className="mb-2 h-8 w-8 animate-spin text-[var(--brand-primary)]" />
+            ) : (
+              <UploadCloud className="mb-2 h-8 w-8 text-[var(--brand-primary)]" />
+            )}
             <span className="break-all text-xs font-semibold text-[var(--text-primary)] sm:text-sm">
-              {stagedFileName
+              {parsingFile
+                ? `Membaca & memvalidasi file "${parsingFileName}"...`
+                : stagedFileName
                 ? `File terpilih: ${stagedFileName} (klik untuk ganti)`
                 : 'Klik untuk pilih file Excel (.xlsx / .xls / .csv)'}
             </span>
             <span className="mt-1 text-[11px] text-[var(--text-muted)] md:text-xs">
-              Deteksi otomatis prefix (pay- / so- / stok-) &amp; header kolom
+              {parsingFile
+                ? 'Mohon tunggu sebentar, sedang memproses sheet Excel...'
+                : 'Deteksi otomatis prefix (pay- / so- / stok-) & header kolom'}
             </span>
             <input
               type="file"
               accept=".xlsx,.xls,.csv"
+              disabled={parsingFile || submitting}
               onChange={handleFileSelect}
               className="hidden"
             />
           </label>
+
+          {parseError && (
+            <div className="mt-3 flex items-start justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/40 dark:text-rose-200">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                <div>
+                  <p className="font-semibold">Gagal Membaca File Excel</p>
+                  <p className="mt-0.5 text-[11px] opacity-90">{parseError}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setParseError(null)}
+                className="rounded-lg p-1 text-rose-600 hover:bg-rose-100 dark:text-rose-300 dark:hover:bg-rose-900/50"
+                aria-label="Tutup pesan error"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
           {/* Staging Preview & Validation Box */}
           {stagedPayload && (
@@ -1294,13 +1491,93 @@ export default function AdminDataPage() {
                 </div>
               )}
 
+              {crossFileDuplicateAnalysis.duplicateCount > 0 && (
+                <div className="mt-3 rounded-xl border border-orange-300 bg-orange-50 px-3 py-2.5 text-[11px] text-orange-950 dark:border-orange-800/80 dark:bg-orange-950/40 dark:text-orange-200">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-orange-600 dark:text-orange-400" />
+                    <div className="min-w-0 flex-1">
+                      <p className="font-bold">
+                        Ditemukan {crossFileDuplicateAnalysis.duplicateCount} baris Payment yang sama dengan file lain
+                        {crossFileDuplicateAnalysis.conflictingFileNames.length > 0 && (
+                          <>
+                            {' '}
+                            (
+                            {crossFileDuplicateAnalysis.conflictingFileNames
+                              .slice(0, 3)
+                              .join(', ')}
+                            {crossFileDuplicateAnalysis.conflictingFileNames.length > 3
+                              ? `, +${crossFileDuplicateAnalysis.conflictingFileNames.length - 3} file lainnya`
+                              : ''}
+                            )
+                          </>
+                        )}
+                      </p>
+                      <p className="mt-0.5 opacity-90">
+                        Karena nama file berbeda, menyimpan semua baris sekaligus akan membuat transaksi tersebut terduplikasi.
+                      </p>
+
+                      <label className="mt-2 flex cursor-pointer items-center gap-2 font-semibold text-orange-950 dark:text-orange-100">
+                        <input
+                          type="checkbox"
+                          checked={skipCrossFileDuplicates}
+                          onChange={(e) =>
+                            setSkipCrossFileDuplicates(e.target.checked)
+                          }
+                          className="h-3.5 w-3.5 rounded border-orange-400 text-orange-600 focus:ring-orange-500"
+                        />
+                        <span>
+                          Lewati otomatis {crossFileDuplicateAnalysis.duplicateCount} baris duplikat (simpan hanya{' '}
+                          {crossFileDuplicateAnalysis.uniqueRows.length} baris baru)
+                        </span>
+                      </label>
+
+                      {crossFileDuplicateAnalysis.duplicateSamples.length > 0 && (
+                        <ul className="mt-2 space-y-0.5 border-t border-orange-200/80 pt-1.5 text-[10px] opacity-90 dark:border-orange-800/60">
+                          {crossFileDuplicateAnalysis.duplicateSamples.map(
+                            ({ index, row, matchedFiles }) => (
+                              <li key={index} className="truncate">
+                                • Baris #{row.rowNo ?? index + 1}:{' '}
+                                <strong>{row.canvasserName}</strong> —{' '}
+                                {row.productName || '-'} ({formatRupiah(row.nominal)}) · sudah ada di{' '}
+                                <span className="font-mono">
+                                  {matchedFiles.slice(0, 2).join(', ')}
+                                </span>
+                              </li>
+                            )
+                          )}
+                          {crossFileDuplicateAnalysis.duplicateCount >
+                            crossFileDuplicateAnalysis.duplicateSamples.length && (
+                            <li className="italic opacity-80">
+                              +
+                              {crossFileDuplicateAnalysis.duplicateCount -
+                                crossFileDuplicateAnalysis.duplicateSamples.length}{' '}
+                              baris duplikat lainnya
+                            </li>
+                          )}
+                        </ul>
+                      )}
+
+                      {skipCrossFileDuplicates && effectiveTotalRowsToSync === 0 && (
+                        <p className="mt-2 rounded-lg bg-orange-100/90 px-2.5 py-1.5 font-semibold text-orange-950 dark:bg-orange-900/40 dark:text-orange-100">
+                          Semua baris pada file ini sudah ada di file lain. Hapus centang di atas jika tetap ingin menyimpan ulang, atau pilih file lain.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                 <div className="rounded-xl bg-[var(--bg-surface)] p-2.5 text-center">
                   <p className="text-base font-bold text-[var(--brand-primary)]">
-                    {stagedPayload.payments?.length ?? 0}
+                    {effectivePaymentsToSync.length}
                   </p>
                   <p className="text-[11px] text-[var(--text-secondary)]">
                     Baris Payment
+                    {skipCrossFileDuplicates &&
+                    crossFileDuplicateAnalysis.duplicateCount > 0
+                      ? ` (-${crossFileDuplicateAnalysis.duplicateCount} dup)`
+                      : ''}
                   </p>
                 </div>
                 <div className="rounded-xl bg-[var(--bg-surface)] p-2.5 text-center">
@@ -1348,12 +1625,17 @@ export default function AdminDataPage() {
                 <div className="mt-3 overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-color)] px-3 py-2 text-[11px]">
                     <span className="font-semibold text-[var(--text-primary)]">
-                      Preview Payment ({stagedPayload.payments.length} baris)
+                      Preview Payment ({effectivePaymentsToSync.length} baris akan disimpan
+                      {skipCrossFileDuplicates &&
+                      crossFileDuplicateAnalysis.duplicateCount > 0
+                        ? ` dari ${stagedPayload.payments.length}`
+                        : ''}
+                      )
                     </span>
                     <span className="font-semibold text-[var(--brand-primary)]">
                       Total:{' '}
                       {formatRupiah(
-                        stagedPayload.payments.reduce(
+                        effectivePaymentsToSync.reduce(
                           (s, r) => s + r.nominal,
                           0
                         )
@@ -1363,30 +1645,53 @@ export default function AdminDataPage() {
 
                   {/* Mobile Preview List */}
                   <div className="divide-y divide-[var(--border-color)] md:hidden">
-                    {stagedPayload.payments.slice(0, 5).map((row, idx) => (
-                      <div key={idx} className="space-y-1 p-3 text-xs">
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <p className="truncate font-bold text-[var(--text-primary)]">
-                              #{row.rowNo ?? idx + 1} {row.canvasserName}
-                            </p>
-                            <p className="truncate font-mono text-[10px] text-[var(--text-muted)]">
-                              {row.canvasserId || '-'} • {row.date}
-                              {row.spv ? ` • SPV: ${row.spv}` : ''}
-                            </p>
+                    {stagedPayload.payments.slice(0, 5).map((row, idx) => {
+                      const isDup =
+                        crossFileDuplicateAnalysis.duplicateIndices.has(idx);
+                      const isSkipped = isDup && skipCrossFileDuplicates;
+                      return (
+                        <div
+                          key={idx}
+                          className={cn(
+                            'space-y-1 p-3 text-xs',
+                            isSkipped && 'bg-orange-50/50 opacity-60 dark:bg-orange-950/20'
+                          )}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="flex items-center gap-1.5 truncate font-bold text-[var(--text-primary)]">
+                                <span className={cn(isSkipped && 'line-through')}>
+                                  #{row.rowNo ?? idx + 1} {row.canvasserName}
+                                </span>
+                                {isDup && (
+                                  <span className="shrink-0 rounded-full bg-orange-100 px-1.5 py-0.5 text-[9px] font-bold text-orange-800 dark:bg-orange-900/60 dark:text-orange-200">
+                                    {isSkipped ? 'Dilewati' : 'Duplikat'}
+                                  </span>
+                                )}
+                              </p>
+                              <p className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                                {row.canvasserId || '-'} • {row.date}
+                                {row.spv ? ` • SPV: ${row.spv}` : ''}
+                              </p>
+                            </div>
+                            <span
+                              className={cn(
+                                'shrink-0 font-bold text-emerald-700 dark:text-emerald-400',
+                                isSkipped && 'line-through'
+                              )}
+                            >
+                              {formatRupiah(row.nominal)}
+                            </span>
                           </div>
-                          <span className="shrink-0 font-bold text-emerald-700 dark:text-emerald-400">
-                            {formatRupiah(row.nominal)}
-                          </span>
+                          <p className="truncate text-[11px] text-[var(--text-secondary)]">
+                            {row.productName || '-'} ({formatNumber(row.totalProduct)} pcs)
+                          </p>
                         </div>
-                        <p className="truncate text-[11px] text-[var(--text-secondary)]">
-                          {row.productName || '-'} ({formatNumber(row.totalProduct)} pcs)
-                        </p>
-                      </div>
-                    ))}
+                      );
+                    })}
                     {stagedPayload.payments.length > 5 && (
                       <p className="px-3 py-2 text-center text-[11px] text-[var(--text-muted)]">
-                        +{stagedPayload.payments.length - 5} baris lainnya siap disimpan
+                        +{stagedPayload.payments.length - 5} baris lainnya siap ditinjau
                       </p>
                     )}
                   </div>
@@ -1408,37 +1713,65 @@ export default function AdminDataPage() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--border-color)]">
-                        {stagedPayload.payments.slice(0, 10).map((row, idx) => (
-                          <tr key={idx}>
-                            <td className="px-3 py-1.5 text-[var(--text-muted)]">
-                              {row.rowNo ?? idx + 1}
-                            </td>
-                            <td className="px-3 py-1.5 font-mono text-[11px]">
-                              {row.date}
-                            </td>
-                            <td className="px-3 py-1.5 font-medium text-[var(--text-secondary)]">
-                              {row.spv || '-'}
-                            </td>
-                            <td className="px-3 py-1.5 font-mono text-[11px] text-[var(--brand-primary)]">
-                              {row.canvasserId || '-'}
-                            </td>
-                            <td className="px-3 py-1.5 font-medium">
-                              {row.canvasserName}
-                            </td>
-                            <td className="px-3 py-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
-                              {row.productId || '-'}
-                            </td>
-                            <td className="px-3 py-1.5">
-                              {row.productName || '-'}
-                            </td>
-                            <td className="px-3 py-1.5 text-right font-semibold">
-                              {formatNumber(row.totalProduct)}
-                            </td>
-                            <td className="px-3 py-1.5 text-right font-semibold text-emerald-700 dark:text-emerald-400">
-                              {formatRupiah(row.nominal)}
-                            </td>
-                          </tr>
-                        ))}
+                        {stagedPayload.payments.slice(0, 10).map((row, idx) => {
+                          const isDup =
+                            crossFileDuplicateAnalysis.duplicateIndices.has(idx);
+                          const isSkipped = isDup && skipCrossFileDuplicates;
+                          return (
+                            <tr
+                              key={idx}
+                              className={cn(
+                                isSkipped &&
+                                  'bg-orange-50/50 text-[var(--text-muted)] opacity-65 dark:bg-orange-950/20'
+                              )}
+                            >
+                              <td className="px-3 py-1.5 text-[var(--text-muted)]">
+                                <span className={cn(isSkipped && 'line-through')}>
+                                  {row.rowNo ?? idx + 1}
+                                </span>
+                                {isDup && (
+                                  <span className="ml-1.5 rounded-full bg-orange-100 px-1.5 py-0.5 text-[9px] font-bold text-orange-800 dark:bg-orange-900/60 dark:text-orange-200">
+                                    {isSkipped ? 'Dilewati' : 'Dup'}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-3 py-1.5 font-mono text-[11px]">
+                                {row.date}
+                              </td>
+                              <td className="px-3 py-1.5 font-medium text-[var(--text-secondary)]">
+                                {row.spv || '-'}
+                              </td>
+                              <td className="px-3 py-1.5 font-mono text-[11px] text-[var(--brand-primary)]">
+                                {row.canvasserId || '-'}
+                              </td>
+                              <td
+                                className={cn(
+                                  'px-3 py-1.5 font-medium',
+                                  isSkipped && 'line-through'
+                                )}
+                              >
+                                {row.canvasserName}
+                              </td>
+                              <td className="px-3 py-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                                {row.productId || '-'}
+                              </td>
+                              <td className="px-3 py-1.5">
+                                {row.productName || '-'}
+                              </td>
+                              <td className="px-3 py-1.5 text-right font-semibold">
+                                {formatNumber(row.totalProduct)}
+                              </td>
+                              <td
+                                className={cn(
+                                  'px-3 py-1.5 text-right font-semibold text-emerald-700 dark:text-emerald-400',
+                                  isSkipped && 'line-through'
+                                )}
+                              >
+                                {formatRupiah(row.nominal)}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -1448,9 +1781,9 @@ export default function AdminDataPage() {
               <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
                 <button
                   type="button"
-                  disabled={submitting}
+                  disabled={submitting || effectiveTotalRowsToSync === 0}
                   onClick={handleCommitSync}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--brand-primary)] px-5 py-2.5 text-xs font-semibold text-white shadow-xs transition hover:bg-[var(--brand-primary-dark)] disabled:opacity-50 sm:w-auto"
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--brand-primary)] px-5 py-2.5 text-xs font-semibold text-white shadow-xs transition hover:bg-[var(--brand-primary-dark)] disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
                 >
                   <UploadCloud className="h-4 w-4" />
                   <span>

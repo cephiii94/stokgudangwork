@@ -43,7 +43,10 @@ export default function StockOpnamePage() {
   const confirm = useConfirm();
   const { data: stockData } = useStockDataset();
   const { data: authStatus } = useAuthStatus();
-  const isGuest = authStatus?.user?.role === 'guest';
+  const isGuest = Boolean(
+    (authStatus?.isGuest && !authStatus?.user) ||
+      authStatus?.user?.role === 'guest'
+  );
 
   const [filterDate, setFilterDate] = useState('');
   const [filterLocation, setFilterLocation] = useState('All');

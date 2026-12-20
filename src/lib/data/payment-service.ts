@@ -457,6 +457,37 @@ export async function getPaymentsByIds(
   return records.filter((r) => idSet.has(r.id));
 }
 
+export async function getPaymentsByResiKey(
+  resiKey: string
+): Promise<PaymentRecord[]> {
+  const cleanKey = resiKey.trim();
+  if (!cleanKey) return [];
+
+  const sql = getNeonSql();
+  if (sql) {
+    try {
+      await ensurePaymentSchema();
+      const rows = (await sql`
+        SELECT
+          id, kode, row_no, tanggal, spv, canvasser_id, canvasser_name,
+          product_id, product_name, total_product,
+          metode, nominal, status, sender_name, transfer_date, catatan, import_key,
+          source_file_id, source_file_name,
+          resi_key, resi_filename, resi_mime_type, resi_size, resi_storage,
+          created_by_name, created_at, updated_at
+        FROM public.payments
+        WHERE resi_key = ${cleanKey}
+      `) as Array<Record<string, unknown>>;
+      return rows.map(mapRowToPayment);
+    } catch (err) {
+      console.error('[Neon getPaymentsByResiKey fallback]', err);
+    }
+  }
+
+  const records = await readLocalPayments();
+  return records.filter((r) => r.resiKey === cleanKey);
+}
+
 async function deleteReceiptIfUnusedNeon(
   resiKey: string | null | undefined,
   resiStorage: 's3' | 'local' | null | undefined

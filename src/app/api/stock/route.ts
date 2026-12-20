@@ -1,10 +1,25 @@
 import { NextResponse } from 'next/server';
 import { getStockDataset } from '@/lib/data/stock-service';
+import { getServerSessionUser } from '@/lib/auth/server';
+import { isGuestSession } from '@/lib/auth/guest';
+import { isNeonAuthConfigured } from '@/lib/db/config';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET() {
   try {
+    const [user, guest] = await Promise.all([
+      isNeonAuthConfigured() ? getServerSessionUser() : Promise.resolve(null),
+      isGuestSession(),
+    ]);
+
+    if (isNeonAuthConfigured() && !user && !guest) {
+      return NextResponse.json(
+        { error: 'Unauthorized. Silakan login terlebih dahulu.' },
+        { status: 401 }
+      );
+    }
+
     const dataset = await getStockDataset();
     return NextResponse.json(dataset, {
       headers: {

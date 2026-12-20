@@ -8,8 +8,8 @@ import React, {
   useSyncExternalStore,
 } from 'react';
 import Link from 'next/link';
-import { usePathname } from 'next/navigation';
-import { useQueryClient } from '@tanstack/react-query';
+import { usePathname, useRouter } from 'next/navigation';
+import { useIsFetching, useQueryClient } from '@tanstack/react-query';
 import {
   Home,
   PieChart,
@@ -30,6 +30,7 @@ import {
   ShieldCheck,
   PanelLeftClose,
   Menu,
+  Eye,
 } from 'lucide-react';
 import { useTheme } from '@/components/providers';
 import { useStockDataset } from '@/hooks/use-stock';
@@ -124,20 +125,44 @@ interface AppShellProps {
 
 export function AppShell({ title, subtitle, children }: AppShellProps) {
   const pathname = usePathname();
+  const router = useRouter();
   const queryClient = useQueryClient();
   const { theme, toggleTheme } = useTheme();
-  const { data, isFetching, refetch } = useStockDataset();
   const { data: authStatus } = useAuthStatus();
+  const isGuestCookie = Boolean(authStatus?.isGuest && !authStatus?.user);
+  const isGuest = isGuestCookie || authStatus?.user?.role === 'guest';
+  const shouldLoadStock = Boolean(
+    authStatus && (!authStatus.authConfigured || authStatus.user || isGuestCookie)
+  );
+  const {
+    data,
+    isFetching: isStockFetching,
+    refetch,
+  } = useStockDataset(shouldLoadStock);
+  const isPaymentsFetching = useIsFetching({ queryKey: ['payments'] }) > 0;
+  const isFetching = pathname.startsWith('/payment')
+    ? isPaymentsFetching || isStockFetching
+    : isStockFetching;
+  const isAuthConfigured = Boolean(
+    authStatus?.authConfigured ?? data?.authConfigured
+  );
 
-  const isGuestSession = authStatus?.user?.role === 'guest';
-  const isAdminUser =
-    (!authStatus?.authConfigured && !isGuestSession) ||
-    authStatus?.user?.role === 'admin';
+  const isAdminUser = Boolean(
+    authStatus &&
+      !isGuest &&
+      (!authStatus.authConfigured || authStatus.user?.role === 'admin')
+  );
 
   const visibleNavItems = useMemo(
     () => NAV_ITEMS.filter((item) => !item.adminOnly || isAdminUser),
     [isAdminUser]
   );
+
+  useEffect(() => {
+    if (isGuest && pathname.startsWith('/admin')) {
+      router.replace('/payment');
+    }
+  }, [isGuest, pathname, router]);
 
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifRead, setNotifRead] = useState(false);
@@ -192,14 +217,30 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
     return list;
   }, [data?.updateTimestamps]);
 
-  const handleSignOut = async () => {
+  const handleRefresh = () => {
+    if (pathname.startsWith('/payment')) {
+      void queryClient.invalidateQueries({ queryKey: ['payments'] });
+    }
+    void refetch();
+  };
+
+  const handleExitGuest = async () => {
     try {
       await fetch('/api/auth/guest', { method: 'DELETE' });
     } catch {
-      // ignore guest cookie clear errors
+      // ignore
     }
+    queryClient.clear();
+    router.replace('/login');
+    router.refresh();
+  };
+
+  const handleSignOut = async () => {
     try {
-      await authClient.signOut();
+      await Promise.all([
+        authClient.signOut(),
+        fetch('/api/auth/guest', { method: 'DELETE' }),
+      ]);
     } catch {
       // ignore if Neon Auth not configured
     }
@@ -207,16 +248,19 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
     window.location.assign('/login');
   };
 
-  const sourceBadge =
-    data?.source === 'neon'
-      ? {
-          label: 'Neon Live',
-          cls: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300',
-        }
-      : {
-          label: 'Mode Bridge',
-          cls: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300',
-        };
+  const isNeonSource = isGuest
+    ? Boolean(authStatus?.databaseConfigured)
+    : data?.source === 'neon';
+
+  const sourceBadge = isNeonSource
+    ? {
+        label: 'Neon Live',
+        cls: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300',
+      }
+    : {
+        label: isGuest ? 'Mode Lokal' : 'Mode Bridge',
+        cls: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300',
+      };
 
   return (
     <div className="flex min-h-screen flex-col md:flex-row">
@@ -245,7 +289,7 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={() => refetch()}
+            onClick={handleRefresh}
             className="rounded-lg p-2 text-[var(--text-secondary)] hover:bg-slate-100 dark:hover:bg-slate-800"
             title="Muat ulang data"
           >
@@ -273,24 +317,29 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
           >
             <Info className="h-4 w-4" />
           </button>
-          {(data?.authConfigured || isGuestSession) && (
+          {isGuestCookie ? (
             <button
               type="button"
-              onClick={handleSignOut}
-              className="rounded-lg p-2 text-[var(--text-secondary)] hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950"
-              aria-label={
-                authStatus?.user?.id === 'guest-session'
-                  ? 'Keluar dari Mode Guest / Login Akun'
-                  : 'Keluar'
-              }
-              title={
-                authStatus?.user?.id === 'guest-session'
-                  ? 'Keluar dari Mode Guest / Login Akun'
-                  : 'Keluar'
-              }
+              onClick={handleExitGuest}
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--brand-primary)] px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-[var(--brand-primary-dark)]"
+              aria-label="Login Akun"
+              title="Login Akun"
             >
-              <LogOut className="h-4 w-4" />
+              <LogIn className="h-3.5 w-3.5" />
+              <span>Login</span>
             </button>
+          ) : (
+            isAuthConfigured && (
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="rounded-lg p-2 text-[var(--text-secondary)] hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950"
+                aria-label="Keluar"
+                title="Keluar"
+              >
+                <LogOut className="h-4 w-4" />
+              </button>
+            )
           )}
         </div>
       </header>
@@ -389,11 +438,21 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
 
             <div className="flex items-center justify-between rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] p-3">
               <div className="min-w-0">
-                <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                  {authStatus?.user?.name || 'Admin PPU'}
+                <p className="flex items-center gap-1.5 truncate text-xs font-semibold text-[var(--text-primary)]">
+                  {isGuest && (
+                    <Eye className="h-3.5 w-3.5 shrink-0 text-[var(--brand-primary)]" />
+                  )}
+                  <span className="truncate">
+                    {isGuestCookie
+                      ? 'Guest (Read-Only)'
+                      : authStatus?.user?.name ||
+                        (isAuthConfigured ? 'Memuat...' : 'Admin PPU')}
+                  </span>
                 </p>
                 <p className="truncate text-[11px] text-[var(--text-muted)]">
-                  {data?.authConfigured || isGuestSession
+                  {isGuestCookie
+                    ? 'Akses lihat semua data & bukti'
+                    : isAuthConfigured
                     ? `${
                         authStatus?.user?.username
                           ? `@${authStatus.user.username} • `
@@ -402,16 +461,21 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
                     : 'Mode Bridge'}
                 </p>
               </div>
-              {data?.authConfigured || isGuestSession ? (
+              {isGuestCookie ? (
+                <button
+                  type="button"
+                  onClick={handleExitGuest}
+                  className="rounded-lg p-1.5 text-[var(--brand-primary)] hover:bg-blue-50 dark:hover:bg-slate-800"
+                  title="Login Akun"
+                >
+                  <LogIn className="h-4 w-4" />
+                </button>
+              ) : isAuthConfigured ? (
                 <button
                   type="button"
                   onClick={handleSignOut}
                   className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950"
-                  title={
-                    authStatus?.user?.id === 'guest-session'
-                      ? 'Keluar dari Mode Guest / Login Akun'
-                      : 'Keluar'
-                  }
+                  title="Keluar"
                 >
                   <LogOut className="h-4 w-4" />
                 </button>
@@ -430,7 +494,12 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
       </aside>
 
       {/* Main Content Area */}
-      <main className="min-w-0 flex-1 px-4 pb-24 pt-5 sm:px-6 md:px-8 md:pb-10 md:pt-7">
+      <main
+        className={cn(
+          'min-w-0 flex-1 px-4 pt-5 sm:px-6 md:px-8 md:pb-10 md:pt-7',
+          isGuest ? 'pb-8' : 'pb-24'
+        )}
+      >
         <header className="mb-6 flex flex-wrap items-center justify-between gap-4">
           <div className="flex min-w-0 flex-1 items-start gap-3">
             {sidebarHidden && (
@@ -461,7 +530,7 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
           <div className="hidden items-center gap-2 md:flex">
             <button
               type="button"
-              onClick={() => refetch()}
+              onClick={handleRefresh}
               className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)]"
             >
               <RefreshCw
@@ -483,52 +552,54 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
               )}
             </button>
 
-            {/* Notifications */}
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => {
-                  setNotifOpen((prev) => !prev);
-                  setNotifRead(true);
-                }}
-                className="relative rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-2 text-[var(--text-secondary)] transition hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)]"
-                aria-label="Notifikasi"
-              >
-                <Bell className="h-4 w-4" />
-                {notifications.length > 0 && !notifRead && (
-                  <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-rose-500" />
-                )}
-              </button>
-
-              {notifOpen && (
-                <div className="absolute right-0 mt-2 w-80 rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-3 shadow-xl z-50">
-                  <div className="mb-2 flex items-center justify-between border-b border-[var(--border-color)] pb-2">
-                    <span className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                      Notifikasi Update
-                    </span>
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      {notifications.length} baru
-                    </span>
-                  </div>
-                  {notifications.length > 0 ? (
-                    <ul className="max-h-60 space-y-2 overflow-y-auto text-xs">
-                      {notifications.map((msg, i) => (
-                        <li
-                          key={i}
-                          className="rounded-lg bg-[var(--bg-page)] px-3 py-2 text-[var(--text-primary)]"
-                        >
-                          {msg}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="py-4 text-center text-xs text-[var(--text-muted)]">
-                      Tidak ada pembaruan hari ini.
-                    </p>
+            {/* Notifications (khusus user login, bukan Guest bukti payment) */}
+            {!isGuest && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNotifOpen((prev) => !prev);
+                    setNotifRead(true);
+                  }}
+                  className="relative rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-2 text-[var(--text-secondary)] transition hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)]"
+                  aria-label="Notifikasi"
+                >
+                  <Bell className="h-4 w-4" />
+                  {notifications.length > 0 && !notifRead && (
+                    <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-rose-500" />
                   )}
-                </div>
-              )}
-            </div>
+                </button>
+
+                {notifOpen && (
+                  <div className="absolute right-0 z-50 mt-2 w-80 rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-3 shadow-xl">
+                    <div className="mb-2 flex items-center justify-between border-b border-[var(--border-color)] pb-2">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                        Notifikasi Update
+                      </span>
+                      <span className="text-[11px] text-[var(--text-muted)]">
+                        {notifications.length} baru
+                      </span>
+                    </div>
+                    {notifications.length > 0 ? (
+                      <ul className="max-h-60 space-y-2 overflow-y-auto text-xs">
+                        {notifications.map((msg, i) => (
+                          <li
+                            key={i}
+                            className="rounded-lg bg-[var(--bg-page)] px-3 py-2 text-[var(--text-primary)]"
+                          >
+                            {msg}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="py-4 text-center text-xs text-[var(--text-muted)]">
+                        Tidak ada pembaruan hari ini.
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             <button
               type="button"
@@ -538,39 +609,52 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
             >
               <Info className="h-4 w-4" />
             </button>
+
+            {isGuest && (
+              <button
+                type="button"
+                onClick={handleExitGuest}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] px-3 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-[var(--brand-primary-dark)]"
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                <span>Login Akun</span>
+              </button>
+            )}
           </div>
         </header>
 
-        {children}
+        {isGuest && !pathname.startsWith('/payment') ? null : children}
       </main>
 
       {/* Mobile Bottom Navigation */}
-      <nav className="fixed bottom-0 left-0 right-0 z-40 border-t border-[var(--border-color)] bg-[var(--bg-surface)]/95 backdrop-blur md:hidden">
-        <div className="flex items-center justify-around">
-          {visibleNavItems.map((item) => {
-            const Icon = item.icon;
-            const active =
-              item.href === '/'
-                ? pathname === '/'
-                : pathname.startsWith(item.href);
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                className={cn(
-                  'flex flex-1 flex-col items-center gap-1 py-2.5 text-[10px] font-medium transition',
-                  active
-                    ? 'text-[var(--brand-primary)]'
-                    : 'text-[var(--text-muted)]'
-                )}
-              >
-                <Icon className="h-5 w-5" />
-                <span>{item.shortLabel}</span>
-              </Link>
-            );
-          })}
-        </div>
-      </nav>
+      {!isGuest && (
+        <nav className="fixed bottom-0 left-0 right-0 z-40 border-t border-[var(--border-color)] bg-[var(--bg-surface)]/95 backdrop-blur md:hidden">
+          <div className="flex items-center justify-around">
+            {visibleNavItems.map((item) => {
+              const Icon = item.icon;
+              const active =
+                item.href === '/'
+                  ? pathname === '/'
+                  : pathname.startsWith(item.href);
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  className={cn(
+                    'flex flex-1 flex-col items-center gap-1 py-2.5 text-[10px] font-medium transition',
+                    active
+                      ? 'text-[var(--brand-primary)]'
+                      : 'text-[var(--text-muted)]'
+                  )}
+                >
+                  <Icon className="h-5 w-5" />
+                  <span>{item.shortLabel}</span>
+                </Link>
+              );
+            })}
+          </div>
+        </nav>
+      )}
 
       {/* Pusat Informasi Modal */}
       <Modal
@@ -579,34 +663,36 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
         title="Pusat Informasi"
         size="md"
       >
-        <div className="mb-4 flex gap-2 border-b border-[var(--border-color)] pb-2">
-          <button
-            type="button"
-            onClick={() => setInfoTab('pengumuman')}
-            className={cn(
-              'rounded-lg px-3.5 py-1.5 text-sm font-medium transition',
-              infoTab === 'pengumuman'
-                ? 'bg-[var(--brand-primary)] text-white'
-                : 'text-[var(--text-secondary)] hover:bg-slate-100 dark:hover:bg-slate-800'
-            )}
-          >
-            Pengumuman
-          </button>
-          <button
-            type="button"
-            onClick={() => setInfoTab('aplikasi')}
-            className={cn(
-              'rounded-lg px-3.5 py-1.5 text-sm font-medium transition',
-              infoTab === 'aplikasi'
-                ? 'bg-[var(--brand-primary)] text-white'
-                : 'text-[var(--text-secondary)] hover:bg-slate-100 dark:hover:bg-slate-800'
-            )}
-          >
-            Informasi Aplikasi
-          </button>
-        </div>
+        {!isGuest && (
+          <div className="mb-4 flex gap-2 border-b border-[var(--border-color)] pb-2">
+            <button
+              type="button"
+              onClick={() => setInfoTab('pengumuman')}
+              className={cn(
+                'rounded-lg px-3.5 py-1.5 text-sm font-medium transition',
+                infoTab === 'pengumuman'
+                  ? 'bg-[var(--brand-primary)] text-white'
+                  : 'text-[var(--text-secondary)] hover:bg-slate-100 dark:hover:bg-slate-800'
+              )}
+            >
+              Pengumuman
+            </button>
+            <button
+              type="button"
+              onClick={() => setInfoTab('aplikasi')}
+              className={cn(
+                'rounded-lg px-3.5 py-1.5 text-sm font-medium transition',
+                infoTab === 'aplikasi'
+                  ? 'bg-[var(--brand-primary)] text-white'
+                  : 'text-[var(--text-secondary)] hover:bg-slate-100 dark:hover:bg-slate-800'
+              )}
+            >
+              Informasi Aplikasi
+            </button>
+          </div>
+        )}
 
-        {infoTab === 'pengumuman' ? (
+        {!isGuest && infoTab === 'pengumuman' ? (
           <div className="space-y-3">
             {(data?.announcements ?? []).length > 0 ? (
               data!.announcements.map((ann) => {

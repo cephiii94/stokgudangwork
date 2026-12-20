@@ -3,16 +3,13 @@ import { getNeonAuth } from '@/lib/auth/server';
 import {
   GUEST_SESSION_COOKIE_NAME,
   verifyGuestSessionToken,
-} from '@/lib/auth/guest-session';
+} from '@/lib/auth/guest-token';
+
+function isGuestAllowedPagePath(pathname: string): boolean {
+  return pathname !== '/admin' && !pathname.startsWith('/admin/');
+}
 
 export async function proxy(request: NextRequest) {
-  const auth = getNeonAuth();
-
-  // Jika Neon Auth belum dikonfigurasi, biarkan aplikasi berjalan dalam mode Bridge/Dev
-  if (!auth) {
-    return NextResponse.next();
-  }
-
   const pathname = request.nextUrl.pathname;
   const isPublicPath =
     pathname === '/login' ||
@@ -27,9 +24,17 @@ export async function proxy(request: NextRequest) {
     return NextResponse.next();
   }
 
-  // Izinkan akses halaman bagi sesi Guest (read-only) yang bertanda tangan valid
-  const guestToken = request.cookies.get(GUEST_SESSION_COOKIE_NAME)?.value;
-  if (verifyGuestSessionToken(guestToken)) {
+  const guestCookie = request.cookies.get(GUEST_SESSION_COOKIE_NAME)?.value;
+  const auth = getNeonAuth();
+
+  // Jika Neon Auth belum dikonfigurasi (mode Bridge/Dev), cegah Guest membuka /admin
+  if (!auth) {
+    if (
+      !isGuestAllowedPagePath(pathname) &&
+      (await verifyGuestSessionToken(guestCookie))
+    ) {
+      return NextResponse.redirect(new URL('/payment', request.url));
+    }
     return NextResponse.next();
   }
 
@@ -37,7 +42,23 @@ export async function proxy(request: NextRequest) {
     loginUrl: '/login',
   });
 
-  return middleware(request);
+  const response = await middleware(request);
+
+  // Izinkan user Guest (read-only) mengakses semua menu non-admin tanpa sesi Neon Auth
+  if (
+    isGuestAllowedPagePath(pathname) &&
+    response.status >= 300 &&
+    response.status < 400
+  ) {
+    const location = response.headers.get('location') || '';
+    if (location.includes('/login')) {
+      if (await verifyGuestSessionToken(guestCookie)) {
+        return NextResponse.next();
+      }
+    }
+  }
+
+  return response;
 }
 
 export const config = {

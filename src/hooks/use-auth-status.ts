@@ -10,6 +10,7 @@ export interface AuthStatusResponse {
   databaseConfigured: boolean;
   storageConfigured: boolean;
   hasUsers?: boolean;
+  isGuest?: boolean;
   user: {
     id: string;
     username: string | null;

@@ -7,9 +7,10 @@ import type {
   StockOpnameRecord,
 } from '@/types/stock';
 
-export function useStockDataset() {
+export function useStockDataset(enabled = true) {
   return useQuery<StockDataset>({
     queryKey: ['stock-dataset'],
+    enabled,
     queryFn: async () => {
       const res = await fetch('/api/stock', { cache: 'no-store' });
       if (!res.ok) throw new Error('Gagal memuat data stok');

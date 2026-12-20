@@ -9,7 +9,12 @@ import {
 } from '@/lib/data/payment-service';
 import { touchExcelUploadStats } from '@/lib/data/excel-file-service';
 import { uploadReceiptToStorage } from '@/lib/storage/s3';
-import { getServerSessionUser, requireAdminAccess } from '@/lib/auth/server';
+import {
+  getServerSessionUser,
+  requireAdminAccess,
+  verifyPaymentReceiptOwnership,
+} from '@/lib/auth/server';
+import { isGuestSession } from '@/lib/auth/guest';
 import { isNeonAuthConfigured } from '@/lib/db/config';
 import type { PaymentStatus } from '@/types/stock';
 
@@ -18,8 +23,11 @@ export const dynamic = 'force-dynamic';
 export async function GET(request: NextRequest) {
   try {
     if (isNeonAuthConfigured()) {
-      const user = await getServerSessionUser();
-      if (!user) {
+      const [user, guest] = await Promise.all([
+        getServerSessionUser(),
+        isGuestSession(),
+      ]);
+      if (!user && !guest) {
         return NextResponse.json(
           { error: 'Unauthorized. Silakan login terlebih dahulu.' },
           { status: 401 }
@@ -55,20 +63,23 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const user = await getServerSessionUser();
+    const [user, guest] = await Promise.all([
+      isNeonAuthConfigured() ? getServerSessionUser() : Promise.resolve(null),
+      isGuestSession(),
+    ]);
+    if ((!user && guest) || user?.role === 'guest') {
+      return NextResponse.json(
+        {
+          error:
+            'Mode Guest bersifat read-only. Silakan login dengan akun resmi untuk mengunggah atau mengubah data payment.',
+        },
+        { status: 403 }
+      );
+    }
     if (isNeonAuthConfigured() && !user) {
       return NextResponse.json(
         { error: 'Unauthorized. Silakan login terlebih dahulu.' },
         { status: 401 }
-      );
-    }
-    if (user?.role === 'guest') {
-      return NextResponse.json(
-        {
-          error:
-            'Akses ditolak. Akun Guest hanya dapat melihat data & bukti payment (read-only).',
-        },
-        { status: 403 }
       );
     }
 
@@ -260,6 +271,21 @@ export async function POST(request: NextRequest) {
           { error: 'Hanya Admin yang dapat menghapus resi.' },
           { status: 403 }
         );
+      }
+      if (!isAdminUser && user) {
+        for (const rec of existingList) {
+          const ownership = verifyPaymentReceiptOwnership(user, rec);
+          if (!ownership.allowed) {
+            return NextResponse.json(
+              {
+                error:
+                  ownership.error ||
+                  'Anda tidak memiliki izin mengunggah resi untuk transaksi milik SPV/Canvasser lain.',
+              },
+              { status: 403 }
+            );
+          }
+        }
       }
       if (!rawResiFile && !removeResi) {
         return NextResponse.json(
