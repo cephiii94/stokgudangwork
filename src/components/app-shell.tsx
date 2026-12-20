@@ -129,8 +129,10 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
   const { data, isFetching, refetch } = useStockDataset();
   const { data: authStatus } = useAuthStatus();
 
+  const isGuestSession = authStatus?.user?.role === 'guest';
   const isAdminUser =
-    !authStatus?.authConfigured || authStatus?.user?.role === 'admin';
+    (!authStatus?.authConfigured && !isGuestSession) ||
+    authStatus?.user?.role === 'admin';
 
   const visibleNavItems = useMemo(
     () => NAV_ITEMS.filter((item) => !item.adminOnly || isAdminUser),
@@ -191,6 +193,11 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
   }, [data?.updateTimestamps]);
 
   const handleSignOut = async () => {
+    try {
+      await fetch('/api/auth/guest', { method: 'DELETE' });
+    } catch {
+      // ignore guest cookie clear errors
+    }
     try {
       await authClient.signOut();
     } catch {
@@ -266,13 +273,21 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
           >
             <Info className="h-4 w-4" />
           </button>
-          {data?.authConfigured && (
+          {(data?.authConfigured || isGuestSession) && (
             <button
               type="button"
               onClick={handleSignOut}
               className="rounded-lg p-2 text-[var(--text-secondary)] hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950"
-              aria-label="Keluar"
-              title="Keluar"
+              aria-label={
+                authStatus?.user?.id === 'guest-session'
+                  ? 'Keluar dari Mode Guest / Login Akun'
+                  : 'Keluar'
+              }
+              title={
+                authStatus?.user?.id === 'guest-session'
+                  ? 'Keluar dari Mode Guest / Login Akun'
+                  : 'Keluar'
+              }
             >
               <LogOut className="h-4 w-4" />
             </button>
@@ -378,7 +393,7 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
                   {authStatus?.user?.name || 'Admin PPU'}
                 </p>
                 <p className="truncate text-[11px] text-[var(--text-muted)]">
-                  {data?.authConfigured
+                  {data?.authConfigured || isGuestSession
                     ? `${
                         authStatus?.user?.username
                           ? `@${authStatus.user.username} • `
@@ -387,12 +402,16 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
                     : 'Mode Bridge'}
                 </p>
               </div>
-              {data?.authConfigured ? (
+              {data?.authConfigured || isGuestSession ? (
                 <button
                   type="button"
                   onClick={handleSignOut}
                   className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950"
-                  title="Keluar"
+                  title={
+                    authStatus?.user?.id === 'guest-session'
+                      ? 'Keluar dari Mode Guest / Login Akun'
+                      : 'Keluar'
+                  }
                 >
                   <LogOut className="h-4 w-4" />
                 </button>

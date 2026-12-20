@@ -158,7 +158,8 @@ export default function AdminDataPage() {
 
   const { data: authStatus, isLoading: authLoading } = useAuthStatus();
   const isAdmin =
-    !authStatus?.authConfigured || authStatus?.user?.role === 'admin';
+    (!authStatus?.authConfigured && authStatus?.user?.role !== 'guest') ||
+    authStatus?.user?.role === 'admin';
 
   const {
     data: stockData,

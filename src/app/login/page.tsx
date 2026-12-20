@@ -11,6 +11,7 @@ import {
   User,
   UserPlus,
   AtSign,
+  Eye,
 } from 'lucide-react';
 import { authClient } from '@/lib/auth/client';
 import { useToast } from '@/components/providers';
@@ -42,6 +43,7 @@ export default function LoginPage() {
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
+  const [guestLoading, setGuestLoading] = useState(false);
   const [statusLoading, setStatusLoading] = useState(true);
   const [authConfigured, setAuthConfigured] = useState(false);
   const [allowInitialSignup, setAllowInitialSignup] = useState(false);
@@ -54,7 +56,7 @@ export default function LoginPage() {
         if (!active) return;
         setAuthConfigured(Boolean(json.authConfigured));
         setAllowInitialSignup(json.hasUsers === false);
-        if (json.user) {
+        if (json.user && json.user.id !== 'guest-session') {
           const nextPath = resolveSafeNextPath();
           if (nextPath.startsWith('/api/')) {
             window.location.assign(nextPath);
@@ -141,6 +143,9 @@ export default function LoginPage() {
         showToast('Login berhasil!', 'success');
       }
 
+      // Bersihkan cookie guest jika sebelumnya masuk sebagai Guest
+      await fetch('/api/auth/guest', { method: 'DELETE' }).catch(() => {});
+
       // Bersihkan seluruh cache React Query & muat ulang penuh agar user/role baru langsung aktif tanpa refresh manual
       queryClient.clear();
       window.location.assign(resolveSafeNextPath());
@@ -151,6 +156,26 @@ export default function LoginPage() {
       );
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleGuestLogin = async () => {
+    setGuestLoading(true);
+    try {
+      const res = await fetch('/api/auth/guest', { method: 'POST' });
+      if (!res.ok) {
+        throw new Error('Gagal masuk sebagai Guest.');
+      }
+      showToast('Masuk sebagai Guest (Mode Read-Only).', 'success');
+      queryClient.clear();
+      window.location.assign(resolveSafeNextPath());
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Gagal masuk sebagai Guest.',
+        'error'
+      );
+    } finally {
+      setGuestLoading(false);
     }
   };
 
@@ -168,7 +193,7 @@ export default function LoginPage() {
           </h1>
           <p className="mt-1 text-xs text-[var(--text-secondary)]">
             {mode === 'login'
-              ? 'Masuk menggunakan Username atau Email (Admin / SPV / Canvasser)'
+              ? 'Masuk menggunakan Username atau Email (Admin / SPV / Canvasser / Guest)'
               : 'Buat akun Admin pertama di sistem'}
           </p>
         </div>
@@ -282,7 +307,7 @@ export default function LoginPage() {
 
           <button
             type="submit"
-            disabled={loading || statusLoading || !authConfigured}
+            disabled={loading || guestLoading || statusLoading || !authConfigured}
             className="flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--brand-primary)] py-2.5 text-sm font-semibold text-white transition hover:bg-[var(--brand-primary-dark)] disabled:opacity-50"
           >
             {mode === 'register' && allowInitialSignup ? (
@@ -298,6 +323,32 @@ export default function LoginPage() {
                 : 'Masuk'}
             </span>
           </button>
+
+          <div className="relative py-1">
+            <div className="absolute inset-0 flex items-center">
+              <div className="w-full border-t border-[var(--border-color)]" />
+            </div>
+            <div className="relative flex justify-center">
+              <span className="bg-[var(--bg-surface)] px-2.5 text-[11px] text-[var(--text-muted)]">
+                atau
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleGuestLogin}
+            disabled={loading || guestLoading}
+            className="flex w-full items-center justify-center gap-2 rounded-xl border border-sky-300 bg-sky-50/80 py-2.5 text-sm font-semibold text-sky-700 transition hover:border-sky-400 hover:bg-sky-100/80 disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-300 dark:hover:bg-sky-950/70"
+          >
+            <Eye className="h-4 w-4" />
+            <span>
+              {guestLoading ? 'Memasuki Mode Guest...' : 'Masuk sebagai Guest'}
+            </span>
+          </button>
+          <p className="text-center text-[11px] text-[var(--text-muted)]">
+            Akses read-only untuk melihat stok, rekap SO, dan bukti payment.
+          </p>
 
           {!allowInitialSignup && authConfigured && (
             <p className="pt-1 text-center text-[11px] text-[var(--text-muted)]">

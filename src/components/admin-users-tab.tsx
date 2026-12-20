@@ -53,6 +53,11 @@ const ROLE_META: Record<
     cls: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
     icon: Users,
   },
+  guest: {
+    label: 'Guest',
+    cls: 'bg-sky-100 text-sky-700 dark:bg-sky-900/40 dark:text-sky-300',
+    icon: Eye,
+  },
 };
 
 export function AdminUsersTab({
@@ -412,6 +417,8 @@ export function AdminUsersTab({
                         ? u.spvName || '-'
                         : u.role === 'canvasser'
                         ? u.canvasserName || '-'
+                        : u.role === 'guest'
+                        ? 'Read-Only (Semua Data & Bukti)'
                         : 'Akses Semua Data'}
                     </td>
                     <td className="px-4 py-3 text-right">
@@ -611,6 +618,9 @@ export function AdminUsersTab({
               </option>
               <option value="canvasser">
                 Canvasser (User — Cek &amp; Upload Resi Payment)
+              </option>
+              <option value="guest">
+                Guest (Read-Only — Lihat Semua Data &amp; Bukti Payment)
               </option>
               <option value="admin">
                 Admin (Akses Penuh + Halaman /admin)

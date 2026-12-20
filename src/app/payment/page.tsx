@@ -188,7 +188,10 @@ export default function PaymentPage() {
   const { data: stockData } = useStockDataset();
   const { data: authStatus } = useAuthStatus();
   const isAdmin =
-    !authStatus?.authConfigured || authStatus?.user?.role === 'admin';
+    (!authStatus?.authConfigured && authStatus?.user?.role !== 'guest') ||
+    authStatus?.user?.role === 'admin';
+  const isGuest = authStatus?.user?.role === 'guest';
+  const canUploadResi = !isGuest;
 
   const [filterMonth, setFilterMonth] = useState('All');
   const [filterDate, setFilterDate] = useState('');
@@ -825,6 +828,7 @@ export default function PaymentPage() {
   };
 
   const openQuickResiModal = (group: PaymentDateGroup) => {
+    if (!canUploadResi) return;
     setQuickResiGroup(group);
     setQuickResiFile(null);
     setQuickSenderName(group.senderName || '');
@@ -1013,16 +1017,24 @@ export default function PaymentPage() {
 
   return (
     <AppShell
-      title="Payment & Upload Resi"
-      subtitle={`Monitoring tagihan payment per canvasser & upload bukti resi ke Object Storage cloudra.id (${
-        paymentData?.storage === 'neon'
-          ? 'Database Neon Aktif'
-          : 'Database Fallback Lokal'
-      })`}
+      title={isGuest ? 'Payment & Bukti Resi' : 'Payment & Upload Resi'}
+      subtitle={
+        isGuest
+          ? `Monitoring tagihan payment per canvasser & lihat bukti payment — Mode Guest Read-Only (${
+              paymentData?.storage === 'neon'
+                ? 'Database Neon Aktif'
+                : 'Database Fallback Lokal'
+            })`
+          : `Monitoring tagihan payment per canvasser & upload bukti resi ke Object Storage cloudra.id (${
+              paymentData?.storage === 'neon'
+                ? 'Database Neon Aktif'
+                : 'Database Fallback Lokal'
+            })`
+      }
     >
       {/* Storage Status & Shortcut Admin Banner */}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs md:mb-5 md:px-4 md:py-3">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <HardDrive className="h-4 w-4 shrink-0 text-[var(--brand-primary)]" />
           <span className="hidden font-semibold text-[var(--text-primary)] sm:inline">
             Object Storage (cloudra.id S3):
@@ -1037,6 +1049,12 @@ export default function PaymentPage() {
             <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 font-semibold text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
               <Clock className="h-3.5 w-3.5" />
               Fallback Lokal
+            </span>
+          )}
+          {isGuest && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2.5 py-0.5 font-semibold text-sky-700 dark:bg-sky-900/40 dark:text-sky-300">
+              <Eye className="h-3.5 w-3.5" />
+              <span>Mode Guest (Read-Only)</span>
             </span>
           )}
         </div>
@@ -1739,18 +1757,20 @@ export default function PaymentPage() {
                         )}
                         <span>Lihat Resi</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => openQuickResiModal(group)}
-                        className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] py-2.5 text-xs font-semibold text-[var(--text-primary)] active:scale-[0.99]"
-                      >
-                        <UploadCloud className="h-4 w-4 text-[var(--brand-primary)]" />
-                        <span>
-                          {group.isPartialUpload ? 'Lengkapi Resi' : 'Ganti Resi'}
-                        </span>
-                      </button>
+                      {canUploadResi && (
+                        <button
+                          type="button"
+                          onClick={() => openQuickResiModal(group)}
+                          className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] py-2.5 text-xs font-semibold text-[var(--text-primary)] active:scale-[0.99]"
+                        >
+                          <UploadCloud className="h-4 w-4 text-[var(--brand-primary)]" />
+                          <span>
+                            {group.isPartialUpload ? 'Lengkapi Resi' : 'Ganti Resi'}
+                          </span>
+                        </button>
+                      )}
                     </>
-                  ) : (
+                  ) : canUploadResi ? (
                     <button
                       type="button"
                       onClick={() => openQuickResiModal(group)}
@@ -1759,6 +1779,11 @@ export default function PaymentPage() {
                       <UploadCloud className="h-4 w-4" />
                       <span>Upload Bukti Resi</span>
                     </button>
+                  ) : (
+                    <div className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--border-color)] bg-[var(--bg-page)] py-2 text-xs font-medium text-[var(--text-muted)]">
+                      <Clock className="h-3.5 w-3.5 text-amber-500" />
+                      <span>Belum ada bukti payment</span>
+                    </div>
                   )}
                 </div>
               </article>
@@ -1909,7 +1934,7 @@ export default function PaymentPage() {
                                 : 'Lihat Resi'}
                             </span>
                           </button>
-                        ) : (
+                        ) : canUploadResi ? (
                           <button
                             type="button"
                             onClick={() => openQuickResiModal(group)}
@@ -1919,6 +1944,11 @@ export default function PaymentPage() {
                             <UploadCloud className="h-3.5 w-3.5" />
                             <span>Upload</span>
                           </button>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-lg bg-amber-100/80 px-2.5 py-1 text-[11px] font-semibold text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
+                            <Clock className="h-3 w-3" />
+                            <span>Belum Upload</span>
+                          </span>
                         )}
                       </td>
                       <td
@@ -1936,17 +1966,39 @@ export default function PaymentPage() {
                                 onClick: () =>
                                   setDetailGroupKey(group.groupKey),
                               },
-                              {
-                                id: 'upload-or-replace',
-                                label: resiRec
-                                  ? group.isPartialUpload
-                                    ? 'Lengkapi Resi'
-                                    : 'Ganti Resi'
-                                  : 'Upload Bukti Resi',
-                                icon: <UploadCloud className="h-3.5 w-3.5" />,
-                                variant: 'primary',
-                                onClick: () => openQuickResiModal(group),
-                              },
+                              ...(resiRec
+                                ? [
+                                    {
+                                      id: 'view-resi',
+                                      label: 'Lihat Bukti Resi',
+                                      icon: isPdf ? (
+                                        <FileText className="h-3.5 w-3.5" />
+                                      ) : (
+                                        <ImageIcon className="h-3.5 w-3.5" />
+                                      ),
+                                      variant: 'primary' as const,
+                                      onClick: () =>
+                                        handleOpenPreview(resiRec, group),
+                                    },
+                                  ]
+                                : []),
+                              ...(canUploadResi
+                                ? [
+                                    {
+                                      id: 'upload-or-replace',
+                                      label: resiRec
+                                        ? group.isPartialUpload
+                                          ? 'Lengkapi Resi'
+                                          : 'Ganti Resi'
+                                        : 'Upload Bukti Resi',
+                                      icon: (
+                                        <UploadCloud className="h-3.5 w-3.5" />
+                                      ),
+                                      variant: 'primary' as const,
+                                      onClick: () => openQuickResiModal(group),
+                                    },
+                                  ]
+                                : []),
                             ]}
                           />
                         </div>
@@ -2134,23 +2186,25 @@ export default function PaymentPage() {
                     <span>Lihat Resi</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => openQuickResiModal(detailGroup)}
-                  className={cn(
-                    'inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition',
-                    detailGroup.status === 'sudah_upload'
-                      ? 'border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--brand-primary)]'
-                      : 'bg-[var(--brand-primary)] text-white hover:bg-[var(--brand-primary-dark)]'
-                  )}
-                >
-                  <UploadCloud className="h-3.5 w-3.5" />
-                  <span>
-                    {detailGroup.status === 'sudah_upload'
-                      ? 'Ganti Resi Tanggal Ini'
-                      : 'Upload Resi Tanggal Ini'}
-                  </span>
-                </button>
+                {canUploadResi && (
+                  <button
+                    type="button"
+                    onClick={() => openQuickResiModal(detailGroup)}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition',
+                      detailGroup.status === 'sudah_upload'
+                        ? 'border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--brand-primary)]'
+                        : 'bg-[var(--brand-primary)] text-white hover:bg-[var(--brand-primary-dark)]'
+                    )}
+                  >
+                    <UploadCloud className="h-3.5 w-3.5" />
+                    <span>
+                      {detailGroup.status === 'sudah_upload'
+                        ? 'Ganti Resi Tanggal Ini'
+                        : 'Upload Resi Tanggal Ini'}
+                    </span>
+                  </button>
+                )}
               </div>
             </div>
 

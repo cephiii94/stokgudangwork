@@ -3,6 +3,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ExcelUploadFile, SyncLogEntry } from '@/types/stock';
 
+export type AppUserRole = 'admin' | 'supervisor' | 'canvasser' | 'guest';
+
 export interface AuthStatusResponse {
   authConfigured: boolean;
   databaseConfigured: boolean;
@@ -13,7 +15,7 @@ export interface AuthStatusResponse {
     username: string | null;
     email: string;
     name: string;
-    role: 'admin' | 'supervisor' | 'canvasser';
+    role: AppUserRole;
     spvName: string | null;
     canvasserName: string | null;
   } | null;
@@ -24,7 +26,7 @@ export interface AdminUserItem {
   username: string;
   email: string;
   fullName: string;
-  role: 'admin' | 'supervisor' | 'canvasser';
+  role: AppUserRole;
   spvName: string;
   canvasserName: string;
   createdAt: string;
@@ -221,7 +223,7 @@ export function useCreateAdminUser() {
       fullName: string;
       email?: string;
       password: string;
-      role: 'admin' | 'supervisor' | 'canvasser';
+      role: AppUserRole;
       spvName?: string;
       canvasserName?: string;
     }) => {
@@ -249,7 +251,7 @@ export function useUpdateAdminUser() {
       fullName?: string;
       email?: string;
       newPassword?: string;
-      role: 'admin' | 'supervisor' | 'canvasser';
+      role: AppUserRole;
       spvName?: string;
       canvasserName?: string;
     }) => {

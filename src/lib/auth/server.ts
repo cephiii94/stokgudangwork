@@ -1,6 +1,12 @@
+import { cookies } from 'next/headers';
 import { createNeonAuth } from '@neondatabase/auth/next/server';
 import { isNeonAuthConfigured } from '@/lib/db/config';
 import { getNeonSql } from '@/lib/db/neon';
+import {
+  GUEST_SESSION_COOKIE_NAME,
+  GUEST_SESSION_USER_ID,
+  verifyGuestSessionToken,
+} from '@/lib/auth/guest-session';
 
 type NeonAuthInstance = ReturnType<typeof createNeonAuth>;
 
@@ -29,6 +35,11 @@ export async function ensureProfilesSchema(): Promise<void> {
   if (!profileSchemaPromise) {
     profileSchemaPromise = (async () => {
       try {
+        await sql`ALTER TYPE public.user_role ADD VALUE IF NOT EXISTS 'guest'`;
+      } catch (err) {
+        console.warn('[ensureProfilesSchema enum warning]', err);
+      }
+      try {
         await sql`
           ALTER TABLE public.profiles
             ADD COLUMN IF NOT EXISTS username TEXT,
@@ -49,12 +60,26 @@ export async function ensureProfilesSchema(): Promise<void> {
   await profileSchemaPromise;
 }
 
+export type UserRole = 'admin' | 'supervisor' | 'canvasser' | 'guest';
+
+export function normalizeUserRole(raw: unknown): UserRole {
+  if (
+    raw === 'admin' ||
+    raw === 'supervisor' ||
+    raw === 'canvasser' ||
+    raw === 'guest'
+  ) {
+    return raw;
+  }
+  return 'canvasser';
+}
+
 export interface AuthSessionUser {
   id: string;
   username: string | null;
   email: string;
   name: string;
-  role: 'admin' | 'supervisor' | 'canvasser';
+  role: UserRole;
   spvName: string | null;
   canvasserName: string | null;
 }
@@ -133,14 +158,37 @@ export async function resolveEmailByIdentifier(
   return usernameToInternalEmail(cleanUsername);
 }
 
+async function getGuestSessionFallback(): Promise<AuthSessionUser | null> {
+  try {
+    const cookieStore = await cookies();
+    const token = cookieStore.get(GUEST_SESSION_COOKIE_NAME)?.value;
+    if (!verifyGuestSessionToken(token)) return null;
+    return {
+      id: GUEST_SESSION_USER_ID,
+      username: 'guest',
+      email: 'guest@ppu.id',
+      name: 'Guest',
+      role: 'guest',
+      spvName: null,
+      canvasserName: null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function getServerSessionUser(): Promise<AuthSessionUser | null> {
   const auth = getNeonAuth();
-  if (!auth) return null;
+  if (!auth) {
+    return await getGuestSessionFallback();
+  }
 
   try {
     const result = await auth.getSession();
     const user = result?.data?.user;
-    if (!user?.id) return null;
+    if (!user?.id) {
+      return await getGuestSessionFallback();
+    }
 
     const email = user.email ?? '';
     const fallbackName =
@@ -201,7 +249,7 @@ export async function getServerSessionUser(): Promise<AuthSessionUser | null> {
     };
   } catch (err) {
     console.error('[Neon Auth getSession error]', err);
-    return null;
+    return await getGuestSessionFallback();
   }
 }
 
@@ -211,11 +259,20 @@ export async function requireAdminAccess(): Promise<{
   error?: string;
   user: AuthSessionUser | null;
 }> {
+  const user = await getServerSessionUser();
+
   if (!isNeonAuthConfigured()) {
+    if (user?.role === 'guest') {
+      return {
+        allowed: false,
+        status: 403,
+        error: 'Akses ditolak. Halaman/API ini hanya untuk Admin.',
+        user,
+      };
+    }
     return { allowed: true, user: null };
   }
 
-  const user = await getServerSessionUser();
   if (!user) {
     return {
       allowed: false,

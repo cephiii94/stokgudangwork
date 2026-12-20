@@ -55,11 +55,20 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const user = isNeonAuthConfigured() ? await getServerSessionUser() : null;
+    const user = await getServerSessionUser();
     if (isNeonAuthConfigured() && !user) {
       return NextResponse.json(
         { error: 'Unauthorized. Silakan login terlebih dahulu.' },
         { status: 401 }
+      );
+    }
+    if (user?.role === 'guest') {
+      return NextResponse.json(
+        {
+          error:
+            'Akses ditolak. Akun Guest hanya dapat melihat data & bukti payment (read-only).',
+        },
+        { status: 403 }
       );
     }
 

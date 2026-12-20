@@ -24,6 +24,7 @@ import {
   useStockDataset,
   useStockOpnames,
 } from '@/hooks/use-stock';
+import { useAuthStatus } from '@/hooks/use-auth-status';
 import { exportOpnameToExcel } from '@/lib/excel';
 import { cn, formatNumber } from '@/lib/utils';
 import type { StockOpnameItem, StockOpnameRecord } from '@/types/stock';
@@ -41,6 +42,8 @@ export default function StockOpnamePage() {
   const { showToast } = useToast();
   const confirm = useConfirm();
   const { data: stockData } = useStockDataset();
+  const { data: authStatus } = useAuthStatus();
+  const isGuest = authStatus?.user?.role === 'guest';
 
   const [filterDate, setFilterDate] = useState('');
   const [filterLocation, setFilterLocation] = useState('All');
@@ -131,6 +134,7 @@ export default function StockOpnamePage() {
   };
 
   const openNewSoModal = () => {
+    if (isGuest) return;
     setEditingId(undefined);
     setSoDate(new Date().toISOString().slice(0, 10));
     setSoLocation('Gudang');
@@ -140,6 +144,7 @@ export default function StockOpnamePage() {
   };
 
   const openEditSoModal = (record: StockOpnameRecord) => {
+    if (isGuest) return;
     setDetailRecord(null);
     setEditingId(record.id);
     setSoDate(record.date);
@@ -335,14 +340,16 @@ export default function StockOpnamePage() {
             <span>Export Excel</span>
           </button>
 
-          <button
-            type="button"
-            onClick={openNewSoModal}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-[var(--brand-primary-dark)]"
-          >
-            <Plus className="h-4 w-4" />
-            <span>Buat SO Baru</span>
-          </button>
+          {!isGuest && (
+            <button
+              type="button"
+              onClick={openNewSoModal}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-[var(--brand-primary-dark)]"
+            >
+              <Plus className="h-4 w-4" />
+              <span>Buat SO Baru</span>
+            </button>
+          )}
         </div>
       </section>
 
@@ -384,8 +391,14 @@ export default function StockOpnamePage() {
                     colSpan={8}
                     className="px-5 py-10 text-center text-sm text-[var(--text-muted)]"
                   >
-                    Belum ada laporan Stock Opname untuk filter ini. Klik{' '}
-                    <strong>Buat SO Baru</strong> untuk mulai mencatat.
+                    {isGuest ? (
+                      'Belum ada laporan Stock Opname untuk filter ini.'
+                    ) : (
+                      <>
+                        Belum ada laporan Stock Opname untuk filter ini. Klik{' '}
+                        <strong>Buat SO Baru</strong> untuk mulai mencatat.
+                      </>
+                    )}
                   </td>
                 </tr>
               ) : (
@@ -674,7 +687,18 @@ export default function StockOpnamePage() {
         }
         size="lg"
         footer={
-          detailRecord && (
+          detailRecord &&
+          (isGuest ? (
+            <div className="flex items-center justify-end">
+              <button
+                type="button"
+                onClick={() => setDetailRecord(null)}
+                className="rounded-xl border border-[var(--border-color)] px-4 py-2 text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                Tutup
+              </button>
+            </div>
+          ) : (
             <div className="flex items-center justify-between gap-2">
               <button
                 type="button"
@@ -695,7 +719,7 @@ export default function StockOpnamePage() {
                 <span>Edit Data</span>
               </button>
             </div>
-          )
+          ))
         }
       >
         {detailRecord && (

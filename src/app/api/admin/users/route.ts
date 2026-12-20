@@ -3,9 +3,11 @@ import { NextRequest, NextResponse } from 'next/server';
 import {
   ensureProfilesSchema,
   getNeonAuth,
+  normalizeUserRole,
   normalizeUsername,
   requireAdminAccess,
   usernameToInternalEmail,
+  type UserRole,
 } from '@/lib/auth/server';
 import { getNeonSql } from '@/lib/db/neon';
 import { isNeonAuthConfigured } from '@/lib/db/config';
@@ -17,7 +19,7 @@ export interface AdminUserProfile {
   username: string;
   email: string;
   fullName: string;
-  role: 'admin' | 'supervisor' | 'canvasser';
+  role: UserRole;
   spvName: string;
   canvasserName: string;
   createdAt: string;
@@ -30,10 +32,7 @@ function mapProfileRow(row: Record<string, unknown>): AdminUserProfile {
     username: row.username ? String(row.username) : '',
     email: row.email ? String(row.email) : '',
     fullName: row.full_name ? String(row.full_name) : '',
-    role:
-      row.role === 'admin' || row.role === 'supervisor'
-        ? row.role
-        : 'canvasser',
+    role: normalizeUserRole(row.role),
     spvName: row.spv_name ? String(row.spv_name) : '',
     canvasserName: row.canvasser_name ? String(row.canvasser_name) : '',
     createdAt: row.created_at
@@ -106,7 +105,13 @@ export async function GET() {
       SELECT id, username, email, full_name, role, spv_name, canvasser_name, created_at, updated_at
       FROM public.profiles
       ORDER BY
-        CASE role WHEN 'admin' THEN 1 WHEN 'supervisor' THEN 2 ELSE 3 END ASC,
+        CASE role
+          WHEN 'admin' THEN 1
+          WHEN 'supervisor' THEN 2
+          WHEN 'canvasser' THEN 3
+          WHEN 'guest' THEN 4
+          ELSE 5
+        END ASC,
         created_at DESC
     `) as Array<Record<string, unknown>>;
 
@@ -148,7 +153,7 @@ export async function POST(request: NextRequest) {
       fullName?: string;
       email?: string;
       password?: string;
-      role?: 'admin' | 'supervisor' | 'canvasser';
+      role?: UserRole;
       spvName?: string;
       canvasserName?: string;
     };
@@ -156,10 +161,7 @@ export async function POST(request: NextRequest) {
     const cleanUsername = normalizeUsername(body.username ?? '');
     const fullName = String(body.fullName ?? '').trim() || cleanUsername;
     const password = String(body.password ?? '');
-    const role: 'admin' | 'supervisor' | 'canvasser' =
-      body.role === 'admin' || body.role === 'supervisor'
-        ? body.role
-        : 'canvasser';
+    const role: UserRole = normalizeUserRole(body.role);
     const spvName =
       role === 'supervisor'
         ? String(body.spvName ?? '')
@@ -337,7 +339,7 @@ export async function PATCH(request: NextRequest) {
       fullName?: string;
       email?: string;
       newPassword?: string;
-      role?: 'admin' | 'supervisor' | 'canvasser';
+      role?: UserRole;
       spvName?: string;
       canvasserName?: string;
     };
@@ -360,7 +362,7 @@ export async function PATCH(request: NextRequest) {
       username: string | null;
       email: string | null;
       full_name: string;
-      role: 'admin' | 'supervisor' | 'canvasser';
+      role: UserRole;
       spv_name: string | null;
       canvasser_name: string | null;
     }>;
@@ -410,10 +412,7 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
-    const role: 'admin' | 'supervisor' | 'canvasser' =
-      body.role === 'admin' || body.role === 'supervisor'
-        ? body.role
-        : 'canvasser';
+    const role: UserRole = normalizeUserRole(body.role);
     const spvName =
       role === 'supervisor'
         ? String(body.spvName ?? '')

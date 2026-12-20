@@ -14,7 +14,7 @@ export const dynamic = 'force-dynamic';
 export async function GET() {
   const authConfigured = isNeonAuthConfigured();
   const [user, hasUsers] = await Promise.all([
-    authConfigured ? getServerSessionUser() : Promise.resolve(null),
+    getServerSessionUser(),
     hasAnyRegisteredProfile(),
   ]);
 

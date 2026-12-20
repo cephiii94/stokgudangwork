@@ -8,8 +8,10 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
 -- 2. Enum Types
 DO $$ BEGIN
-  CREATE TYPE user_role AS ENUM ('admin', 'supervisor', 'canvasser');
+  CREATE TYPE user_role AS ENUM ('admin', 'supervisor', 'canvasser', 'guest');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+ALTER TYPE user_role ADD VALUE IF NOT EXISTS 'guest';
 
 DO $$ BEGIN
   CREATE TYPE stock_item_status AS ENUM ('Gudang', 'Alokasi', 'Sell In');

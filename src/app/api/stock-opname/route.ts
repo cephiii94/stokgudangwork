@@ -29,11 +29,20 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const user = isNeonAuthConfigured() ? await getServerSessionUser() : null;
+    const user = await getServerSessionUser();
     if (isNeonAuthConfigured() && !user) {
       return NextResponse.json(
         { error: 'Unauthorized. Silakan login terlebih dahulu.' },
         { status: 401 }
+      );
+    }
+    if (user?.role === 'guest') {
+      return NextResponse.json(
+        {
+          error:
+            'Akses ditolak. Akun Guest bersifat read-only dan tidak dapat menyimpan Stock Opname.',
+        },
+        { status: 403 }
       );
     }
 
@@ -91,14 +100,21 @@ export async function POST(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   try {
-    if (isNeonAuthConfigured()) {
-      const user = await getServerSessionUser();
-      if (!user) {
-        return NextResponse.json(
-          { error: 'Unauthorized. Silakan login terlebih dahulu.' },
-          { status: 401 }
-        );
-      }
+    const user = await getServerSessionUser();
+    if (isNeonAuthConfigured() && !user) {
+      return NextResponse.json(
+        { error: 'Unauthorized. Silakan login terlebih dahulu.' },
+        { status: 401 }
+      );
+    }
+    if (user?.role === 'guest') {
+      return NextResponse.json(
+        {
+          error:
+            'Akses ditolak. Akun Guest bersifat read-only dan tidak dapat menghapus Stock Opname.',
+        },
+        { status: 403 }
+      );
     }
 
     const { searchParams } = new URL(request.url);

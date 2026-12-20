@@ -1,5 +1,9 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { getNeonAuth } from '@/lib/auth/server';
+import {
+  GUEST_SESSION_COOKIE_NAME,
+  verifyGuestSessionToken,
+} from '@/lib/auth/guest-session';
 
 export async function proxy(request: NextRequest) {
   const auth = getNeonAuth();
@@ -20,6 +24,12 @@ export async function proxy(request: NextRequest) {
     pathname.startsWith('/icon.png');
 
   if (isPublicPath) {
+    return NextResponse.next();
+  }
+
+  // Izinkan akses halaman bagi sesi Guest (read-only) yang bertanda tangan valid
+  const guestToken = request.cookies.get(GUEST_SESSION_COOKIE_NAME)?.value;
+  if (verifyGuestSessionToken(guestToken)) {
     return NextResponse.next();
   }
 
