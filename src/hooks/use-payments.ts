@@ -7,20 +7,24 @@ import type {
   PaymentUploadRecord,
 } from '@/types/stock';
 
-export function usePayments(filters: {
-  date?: string;
-  month?: string;
-  spv?: string;
-  canvasser?: string;
-  status?: string;
-  search?: string;
-}) {
+export function usePayments(
+  filters: {
+    date?: string;
+    month?: string;
+    spv?: string;
+    canvasser?: string;
+    status?: string;
+    search?: string;
+  },
+  options?: { enabled?: boolean }
+) {
   return useQuery<{
     records: PaymentRecord[];
     pendingUploads: PaymentUploadRecord[];
     storage: 'neon' | 'local_file';
     objectStorageConfigured: boolean;
   }>({
+    enabled: options?.enabled ?? true,
     queryKey: [
       'payments',
       filters.date ?? '',

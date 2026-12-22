@@ -140,8 +140,11 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
     refetch,
   } = useStockDataset(shouldLoadStock);
   const isPaymentsFetching = useIsFetching({ queryKey: ['payments'] }) > 0;
+  const isOpnamesFetching = useIsFetching({ queryKey: ['stock-opnames'] }) > 0;
   const isFetching = pathname.startsWith('/payment')
     ? isPaymentsFetching || isStockFetching
+    : pathname === '/'
+    ? isStockFetching || isPaymentsFetching || isOpnamesFetching
     : isStockFetching;
   const isAuthConfigured = Boolean(
     authStatus?.authConfigured ?? data?.authConfigured
@@ -218,8 +221,14 @@ export function AppShell({ title, subtitle, children }: AppShellProps) {
   }, [data?.updateTimestamps]);
 
   const handleRefresh = () => {
-    if (pathname.startsWith('/payment')) {
+    if (pathname === '/' || pathname.startsWith('/payment')) {
       void queryClient.invalidateQueries({ queryKey: ['payments'] });
+    }
+    if (pathname === '/' || pathname.startsWith('/stock-opname')) {
+      void queryClient.invalidateQueries({ queryKey: ['stock-opnames'] });
+    }
+    if (pathname === '/' && isAdminUser) {
+      void queryClient.invalidateQueries({ queryKey: ['admin-sync-logs'] });
     }
     void refetch();
   };

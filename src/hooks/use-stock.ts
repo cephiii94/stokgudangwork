@@ -21,11 +21,15 @@ export function useStockDataset(enabled = true) {
   });
 }
 
-export function useStockOpnames(filters: { date?: string; location?: string }) {
+export function useStockOpnames(
+  filters: { date?: string; location?: string },
+  options?: { enabled?: boolean }
+) {
   return useQuery<{
     records: StockOpnameRecord[];
     storage: 'neon' | 'local_file';
   }>({
+    enabled: options?.enabled ?? true,
     queryKey: ['stock-opnames', filters.date ?? '', filters.location ?? 'All'],
     queryFn: async () => {
       const params = new URLSearchParams();
