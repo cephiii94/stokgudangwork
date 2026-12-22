@@ -3,6 +3,7 @@ export interface ReceiptAccessActor {
   username?: string | null;
   spvName?: string | null;
   canvasserName?: string | null;
+  employeeCode?: string | null;
 }
 
 export interface ReceiptOwnershipTarget {
@@ -68,6 +69,7 @@ export function checkReceiptOwnership(
   // Role: canvasser
   const expectedCanvasser = normalizeAccessIdentity(actor.canvasserName);
   const expectedUsername = normalizeAccessIdentity(actor.username);
+  const expectedEmpCode = normalizeAccessIdentity(actor.employeeCode);
   const paymentCanvName = normalizeAccessIdentity(payment.canvasserName);
   const paymentCanvId = normalizeAccessIdentity(payment.canvasserId);
 
@@ -79,15 +81,27 @@ export function checkReceiptOwnership(
     return { allowed: true };
   }
 
-  if (expectedUsername && paymentCanvId && paymentCanvId === expectedUsername) {
+  if (
+    expectedEmpCode &&
+    ((paymentCanvId && paymentCanvId === expectedEmpCode) ||
+      (paymentCanvName && paymentCanvName === expectedEmpCode))
+  ) {
     return { allowed: true };
   }
 
-  if (!expectedCanvasser) {
+  if (
+    expectedUsername &&
+    ((paymentCanvId && paymentCanvId === expectedUsername) ||
+      (paymentCanvName && paymentCanvName === expectedUsername))
+  ) {
+    return { allowed: true };
+  }
+
+  if (!expectedCanvasser && !expectedEmpCode) {
     return {
       allowed: false,
       reason:
-        'Profil Canvasser Anda belum dikaitkan dengan nama Canvasser. Hubungi Admin untuk melengkapi profil agar dapat mengakses bukti resi.',
+        'Profil Canvasser Anda belum dikaitkan dengan nama atau ID Canvasser. Hubungi Admin untuk melengkapi profil agar dapat mengakses bukti resi.',
     };
   }
 

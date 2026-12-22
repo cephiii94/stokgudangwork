@@ -272,7 +272,7 @@ function PaymentRowEditBody({
             type="text"
             value={canvasserId}
             onChange={(e) => setCanvasserId(e.target.value)}
-            placeholder="Contoh: FL-26116248"
+            placeholder="Contoh: SF-26116243 / FL-26116248"
             className={cn(FIELD_INPUT_CLS, 'font-mono')}
           />
         </div>

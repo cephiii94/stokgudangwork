@@ -118,7 +118,7 @@ export default function LoginPage() {
 
     const cleanIdentifier = identifier.trim();
     if (!cleanIdentifier) {
-      showToast('Username atau email wajib diisi.', 'warning');
+      showToast('ID Karyawan, username, atau email wajib diisi.', 'warning');
       return;
     }
 
@@ -142,7 +142,7 @@ export default function LoginPage() {
         }
         showToast('Akun Admin awal berhasil dibuat & login!', 'success');
       } else {
-        // Resolve username (misal: admin, army, fl-26116248) -> email untuk Neon Auth
+        // Resolve ID Karyawan (misal: FL-12345) atau username (misal: admin, army) -> email untuk Neon Auth
         let resolvedEmail = cleanIdentifier.toLowerCase();
         if (!cleanIdentifier.includes('@')) {
           const resolveRes = await fetch('/api/auth/resolve-username', {
@@ -155,7 +155,9 @@ export default function LoginPage() {
             error?: string;
           };
           if (!resolveRes.ok || !resolveJson.email) {
-            throw new Error(resolveJson.error || 'Username tidak valid.');
+            throw new Error(
+              resolveJson.error || 'ID Karyawan atau username tidak valid.'
+            );
           }
           resolvedEmail = resolveJson.email;
         }
@@ -166,7 +168,8 @@ export default function LoginPage() {
         });
         if (result.error) {
           throw new Error(
-            result.error.message || 'Username / email atau password salah.'
+            result.error.message ||
+              'ID Karyawan / username atau password salah.'
           );
         }
         showToast('Login berhasil!', 'success');
@@ -238,7 +241,7 @@ export default function LoginPage() {
           </h1>
           <p className="mt-1 text-xs text-[var(--text-secondary)]">
             {mode === 'login'
-              ? 'Masuk menggunakan Username atau Email (Admin / SPV / Canvasser / Guest)'
+              ? 'Masuk menggunakan ID Karyawan (SF- Canvasser / FL- Promotor), Username, atau Email'
               : 'Buat akun Admin pertama di sistem'}
           </p>
         </div>
@@ -325,7 +328,7 @@ export default function LoginPage() {
 
           <div>
             <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-              Username atau Email
+              ID Karyawan / Username / Email
             </label>
             <div className="relative">
               <AtSign className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
@@ -336,7 +339,7 @@ export default function LoginPage() {
                 required
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
-                placeholder="Contoh: admin, army, fl-26116248, atau email"
+                placeholder="Contoh: SF-12345, FL-12345, admin, army, atau email"
                 className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] py-2.5 pl-9 pr-3 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
               />
             </div>
@@ -384,7 +387,8 @@ export default function LoginPage() {
 
           {!allowInitialSignup && authConfigured && (
             <p className="pt-1 text-center text-[11px] text-[var(--text-muted)]">
-              Belum punya username &amp; password? Hubungi{' '}
+              Belum punya akses login (ID Karyawan / username &amp; password)?
+              Hubungi{' '}
               <strong className="text-[var(--text-secondary)]">Admin PPU</strong>{' '}
               untuk dibuatkan akun.
             </p>

@@ -15,7 +15,12 @@ import { ProviderBadge, JenisBadge } from '@/components/ui/badges';
 import { PaginationBar } from '@/components/ui/pagination-bar';
 import { QrCodeModal } from '@/components/qr-code-modal';
 import { usePagination } from '@/hooks/use-pagination';
+import { useAuthStatus } from '@/hooks/use-auth-status';
 import { useStockDataset } from '@/hooks/use-stock';
+import {
+  buildCanvasserScope,
+  isLocationOwnedByCanvasser,
+} from '@/lib/auth/canvasser-scope';
 import { formatNumber } from '@/lib/utils';
 import type { SerialNumberItem } from '@/types/stock';
 
@@ -26,6 +31,12 @@ export default function CanvasserDetailPage({
 }) {
   const { name } = use(params);
   const canvasserName = decodeURIComponent(name);
+
+  const { data: authStatus } = useAuthStatus();
+  const sessionUser = authStatus?.user ?? null;
+  const isRestrictedCanvasserView =
+    sessionUser?.role === 'canvasser' &&
+    !isLocationOwnedByCanvasser(buildCanvasserScope(sessionUser), canvasserName);
 
   const { data, isLoading, isFetching, refetch } = useStockDataset();
   const [search, setSearch] = useState('');
@@ -76,6 +87,18 @@ export default function CanvasserDetailPage({
           <span>Kembali ke Ringkasan</span>
         </Link>
       </div>
+
+      {isRestrictedCanvasserView ? (
+        <div className="surface-card p-8 text-center">
+          <p className="text-sm font-bold text-[var(--text-primary)]">
+            Akses Terbatas
+          </p>
+          <p className="mt-1.5 text-xs text-[var(--text-secondary)]">
+            Akun Canvasser hanya dapat melihat data stok miliknya sendiri.
+          </p>
+        </div>
+      ) : (
+        <>
 
       {/* Summary Cards */}
       <section className="mb-6 grid gap-4 sm:grid-cols-3">
@@ -239,6 +262,8 @@ export default function CanvasserDetailPage({
         jenis={qrState.jenis}
         items={qrState.items}
       />
+        </>
+      )}
     </AppShell>
   );
 }

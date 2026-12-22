@@ -1,7 +1,10 @@
 import * as XLSX from 'xlsx';
 import type {
+  BatchUserImportItem,
   CanvasserProductGroup,
   DetectedExcelCategory,
+  EmployeeImportItem,
+  EmployeeRecord,
   ExcelUploadFile,
   GudangItem,
   PaymentRecord,
@@ -11,6 +14,7 @@ import type {
   SyncPayload,
   SyncPaymentRawItem,
 } from '@/types/stock';
+import { normalizeAccountUsername } from '@/lib/employee-user-match';
 import {
   formatIndonesianDate,
   normalizeSlug,
@@ -57,6 +61,22 @@ const KNOWN_HEADER_TOKENS = new Set([
   'fisik',
   'lokasi',
   'kode',
+  'idkaryawan',
+  'nik',
+  'namakaryawan',
+  'namalengkap',
+  'jabatan',
+  'posisi',
+  'nohp',
+  'whatsapp',
+  'username',
+  'user',
+  'password',
+  'pasword',
+  'pass',
+  'sandi',
+  'tanggalmasuk',
+  'tglmasuk',
 ]);
 
 function normalizeHeaderToken(val: unknown): string {
@@ -535,7 +555,12 @@ function buildPaymentWorksheet(
       'Product Name': r.productName || emptyVal,
       'Total Product': r.totalProduct,
       'Total Payment': r.nominal,
-      'Status Resi': r.status === 'sudah_upload' ? 'Sudah Upload' : 'Belum Upload',
+      'Status Resi':
+        r.status === 'sudah_upload'
+          ? 'Sudah Upload'
+          : r.status === 'menunggu_excel'
+          ? 'Menunggu Excel'
+          : 'Belum Upload',
       'Nama Pengirim': r.senderName || emptyVal,
       'Tanggal Transfer': r.transferDate
         ? formatIsoToDmy(r.transferDate)
@@ -1502,4 +1527,457 @@ export function downloadExcelTemplate() {
     'Rekap SO'
   );
   XLSX.writeFile(wb, 'template-master-ppu.xlsx');
+}
+
+export function downloadEmployeeExcelTemplate() {
+  const wb = XLSX.utils.book_new();
+  const sampleRows = [
+    {
+      No: 1,
+      'ID Karyawan': 'FL-26116248',
+      'Nama Karyawan': 'Titi rina rusdiana',
+      Jabatan: 'Promotor',
+      SPV: 'ARMY ISMAWATI',
+      'No HP': '081234567890',
+      Username: '',
+      Status: 'Aktif',
+      'Tanggal Masuk': '01/11/2026',
+      Catatan: 'Promotor (ID FL-) area Penajam',
+    },
+    {
+      No: 2,
+      'ID Karyawan': 'SF-26116243',
+      'Nama Karyawan': 'Riski ramadani',
+      Jabatan: 'Canvasser',
+      SPV: 'Muhammad Yusuf Abdillah Yahya',
+      'No HP': '081298765432',
+      Username: '',
+      Status: 'Aktif',
+      'Tanggal Masuk': '01/11/2026',
+      Catatan: 'Canvasser (ID SF-) area Waru',
+    },
+    {
+      No: 3,
+      'ID Karyawan': 'SPV-001',
+      'Nama Karyawan': 'ARMY ISMAWATI',
+      Jabatan: 'Supervisor',
+      SPV: '',
+      'No HP': '081311223344',
+      Username: 'army',
+      Status: 'Aktif',
+      'Tanggal Masuk': '01/01/2026',
+      Catatan: 'Supervisor tim Penajam',
+    },
+    {
+      No: 4,
+      'ID Karyawan': 'GDG-001',
+      'Nama Karyawan': 'Staff Gudang PPU',
+      Jabatan: 'Gudang',
+      SPV: '',
+      'No HP': '085200112233',
+      Username: '',
+      Status: 'Aktif',
+      'Tanggal Masuk': '01/01/2026',
+      Catatan: 'Admin / operasional gudang',
+    },
+  ];
+
+  const wsKaryawan = XLSX.utils.json_to_sheet(sampleRows);
+  wsKaryawan['!cols'] = [
+    { wch: 6 },
+    { wch: 16 },
+    { wch: 28 },
+    { wch: 14 },
+    { wch: 28 },
+    { wch: 16 },
+    { wch: 20 },
+    { wch: 12 },
+    { wch: 15 },
+    { wch: 30 },
+  ];
+  XLSX.utils.book_append_sheet(wb, wsKaryawan, 'Karyawan');
+
+  const panduanRows = [
+    {
+      Kolom: 'ID Karyawan',
+      Wajib: 'Disarankan',
+      Keterangan:
+        'Kode karyawan: SF-... untuk Canvasser, FL-... untuk Promotor, SPV-... untuk Supervisor, GDG-... untuk Gudang. Dipakai untuk login, auto-match Upload Batch User, dan auto-match bukti payment.',
+    },
+    {
+      Kolom: 'Nama Karyawan',
+      Wajib: 'Wajib',
+      Keterangan:
+        'Nama lengkap karyawan. Canvasser (SF-) & Promotor (FL-) aktif otomatis muncul di dropdown Upload Bukti Payment.',
+    },
+    {
+      Kolom: 'Jabatan',
+      Wajib: 'Opsional (Otomatis dari ID)',
+      Keterangan:
+        'Contoh: Canvasser (ID SF-), Promotor (ID FL-), Supervisor, Admin, Gudang. Bila dikosongkan, sistem otomatis mengisi Promotor untuk ID FL- dan Canvasser untuk ID SF-.',
+    },
+    {
+      Kolom: 'SPV',
+      Wajib: 'Disarankan untuk Canvasser',
+      Keterangan:
+        'Nama Supervisor penanggung jawab. Memungkinkan dropdown Canvasser otomatis terfilter per tim SPV.',
+    },
+    {
+      Kolom: 'No HP',
+      Wajib: 'Opsional',
+      Keterangan: 'Nomor HP / WhatsApp karyawan.',
+    },
+    {
+      Kolom: 'Username',
+      Wajib: 'Opsional (Boleh Kosong)',
+      Keterangan:
+        'Aman dikosongkan di file Excel. Jika kosong, login & auto-match batch user otomatis memakai ID Karyawan (misal: FL-26116248). Isi hanya jika karyawan punya username khusus (misal: army).',
+    },
+    {
+      Kolom: 'Status',
+      Wajib: 'Opsional (Default: Aktif)',
+      Keterangan:
+        'Isi "Aktif" atau "Nonaktif". Hanya karyawan berstatus Aktif yang muncul di dropdown Upload Payment.',
+    },
+    {
+      Kolom: 'Tanggal Masuk',
+      Wajib: 'Opsional',
+      Keterangan: 'Format DD/MM/YYYY atau YYYY-MM-DD (contoh: 01/11/2026).',
+    },
+    {
+      Kolom: 'Catatan',
+      Wajib: 'Opsional',
+      Keterangan: 'Keterangan tambahan bila diperlukan.',
+    },
+  ];
+  const wsPanduan = XLSX.utils.json_to_sheet(panduanRows);
+  wsPanduan['!cols'] = [{ wch: 18 }, { wch: 24 }, { wch: 80 }];
+  XLSX.utils.book_append_sheet(wb, wsPanduan, 'Panduan Pengisian');
+
+  XLSX.writeFile(wb, 'template-database-karyawan-ppu.xlsx');
+}
+
+export function exportEmployeesToExcel(employees: EmployeeRecord[]) {
+  const rows = employees.map((e, idx) => ({
+    No: idx + 1,
+    'ID Karyawan': e.employeeCode || '',
+    'Nama Karyawan': e.fullName,
+    Jabatan: e.position || 'Canvasser',
+    SPV: e.spvName || '',
+    'No HP': e.phone || '',
+    Username: e.username || '',
+    Status: e.status === 'nonaktif' ? 'Nonaktif' : 'Aktif',
+    'Tanggal Masuk': e.joinDate ? formatIsoToDmy(e.joinDate) : '',
+    Catatan: e.notes || '',
+  }));
+
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.json_to_sheet(
+    rows.length > 0
+      ? rows
+      : [
+          {
+            No: 1,
+            'ID Karyawan': '',
+            'Nama Karyawan': '',
+            Jabatan: 'Canvasser',
+            SPV: '',
+            'No HP': '',
+            Username: '',
+            Status: 'Aktif',
+            'Tanggal Masuk': '',
+            Catatan: '',
+          },
+        ]
+  );
+  ws['!cols'] = [
+    { wch: 6 },
+    { wch: 16 },
+    { wch: 28 },
+    { wch: 14 },
+    { wch: 28 },
+    { wch: 16 },
+    { wch: 20 },
+    { wch: 12 },
+    { wch: 15 },
+    { wch: 30 },
+  ];
+  XLSX.utils.book_append_sheet(wb, ws, 'Karyawan');
+  XLSX.writeFile(
+    wb,
+    `database-karyawan-ppu-${new Date().toISOString().slice(0, 10)}.xlsx`
+  );
+}
+
+export async function parseEmployeeExcelFile(file: File): Promise<{
+  employees: EmployeeImportItem[];
+  detectedSheets: string[];
+  warnings: string[];
+}> {
+  const buffer = await file.arrayBuffer();
+  const normalizedBytes = normalizeZip64DataDescriptors(buffer);
+  const wb = XLSX.read(normalizedBytes, {
+    type: 'array',
+    cellDates: false,
+    cellFormula: false,
+    cellHTML: false,
+    cellStyles: false,
+    dense: true,
+  });
+
+  const employees: EmployeeImportItem[] = [];
+  const detectedSheets: string[] = [];
+  const warnings: string[] = [];
+
+  for (const sheetName of wb.SheetNames) {
+    const lowerSheet = sheetName.trim().toLowerCase();
+    // Lewati sheet panduan jika user meng-upload langsung dari file template
+    if (lowerSheet.includes('panduan') || lowerSheet.includes('guide')) {
+      continue;
+    }
+
+    const ws = wb.Sheets[sheetName];
+    const rows = extractSheetRowsWithSmartHeader(ws);
+    if (rows.length === 0) continue;
+
+    detectedSheets.push(sheetName);
+    let skipped = 0;
+
+    for (const row of rows) {
+      const fullName = getField(row, [
+        'namakaryawan',
+        'namalengkap',
+        'nama',
+        'name',
+        'fullname',
+        'canvassername',
+        'namacanvasser',
+        'canvasser',
+        'karyawan',
+      ]);
+      if (!fullName) {
+        skipped++;
+        continue;
+      }
+
+      const employeeCode = getField(row, [
+        'idkaryawan',
+        'canvasserid',
+        'kodekaryawan',
+        'id',
+        'nik',
+        'nip',
+        'kode',
+        'employeecode',
+      ]);
+      const rawPosition = getField(row, [
+        'jabatan',
+        'posisi',
+        'position',
+        'role',
+        'divisi',
+      ]);
+      const position =
+        rawPosition ||
+        (/^fl[-_]/i.test(employeeCode)
+          ? 'Promotor'
+          : /^spv[-_]/i.test(employeeCode)
+          ? 'Supervisor'
+          : /^gdg[-_]/i.test(employeeCode)
+          ? 'Gudang'
+          : 'Canvasser');
+      const spvName = getField(row, [
+        'spv',
+        'supervisor',
+        'namaspv',
+        'spvname',
+        'atasan',
+      ])
+        .replace(/\s+/g, ' ')
+        .trim();
+      const phone = getField(row, [
+        'nohp',
+        'hp',
+        'telepon',
+        'telp',
+        'notelp',
+        'whatsapp',
+        'nowa',
+        'wa',
+        'phone',
+      ]);
+      const rawUsername = getField(row, [
+        'username',
+        'user',
+        'userid',
+        'userlogin',
+        'akun',
+        'login',
+      ]);
+      const username = normalizeAccountUsername(rawUsername);
+      const rawStatus = getField(row, ['status', 'aktif']).toLowerCase();
+      const status =
+        rawStatus === 'nonaktif' ||
+        rawStatus === 'non-aktif' ||
+        rawStatus === 'tidak aktif' ||
+        rawStatus === 'inactive' ||
+        rawStatus === 'resign'
+          ? ('nonaktif' as const)
+          : ('aktif' as const);
+      const rawJoinDate = getRawField(row, [
+        'tanggalmasuk',
+        'tglmasuk',
+        'joindate',
+        'tanggalgabung',
+        'tglgabung',
+      ]);
+      const joinDate =
+        rawJoinDate !== undefined && String(rawJoinDate).trim() !== ''
+          ? parseExcelDateToIso(rawJoinDate)
+          : null;
+      const notes = getField(row, ['catatan', 'keterangan', 'note', 'notes']);
+
+      employees.push({
+        employeeCode,
+        fullName,
+        position,
+        spvName,
+        phone,
+        username,
+        status,
+        joinDate,
+        notes,
+      });
+    }
+
+    if (skipped > 0) {
+      warnings.push(
+        `Sheet "${sheetName}": ${skipped} baris tanpa Nama Karyawan dilewati.`
+      );
+    }
+  }
+
+  return { employees, detectedSheets, warnings };
+}
+
+export function downloadBatchUserExcelTemplate() {
+  const wb = XLSX.utils.book_new();
+  const sampleRows = [
+    { User: 'FL-26116248', Password: 'ppu12345' },
+    { User: 'SF-26116243', Password: 'ppu12345' },
+    { User: 'army', Password: 'ppu12345' },
+    { User: 'GDG-001', Password: 'ppu12345' },
+  ];
+
+  const wsUser = XLSX.utils.json_to_sheet(sampleRows);
+  wsUser['!cols'] = [{ wch: 24 }, { wch: 22 }];
+  XLSX.utils.book_append_sheet(wb, wsUser, 'Batch User');
+
+  const panduanRows = [
+    {
+      Kolom: 'User',
+      Wajib: 'Wajib',
+      Keterangan:
+        'Bisa diisi ID Karyawan (SF-... untuk Canvasser, FL-... untuk Promotor, GDG-... untuk Gudang) maupun Username (misal: army). Otomatis dicocokkan dengan Database Karyawan untuk mengisi Nama Lengkap, Role/Jabatan & tautan SPV/Canvasser.',
+    },
+    {
+      Kolom: 'Password',
+      Wajib: 'Wajib',
+      Keterangan:
+        'Password login akun minimal 8 karakter (contoh: ppu12345). Header "Password" atau "Pasword" sama-sama didukung.',
+    },
+    {
+      Kolom: 'Email (Opsional)',
+      Wajib: 'Opsional',
+      Keterangan:
+        'Jika dikosongkan, sistem otomatis mengisi format <username>@ppu.id agar user langsung bisa login memakai Username & Password.',
+    },
+  ];
+  const wsPanduan = XLSX.utils.json_to_sheet(panduanRows);
+  wsPanduan['!cols'] = [{ wch: 20 }, { wch: 14 }, { wch: 84 }];
+  XLSX.utils.book_append_sheet(wb, wsPanduan, 'Panduan Pengisian');
+
+  XLSX.writeFile(wb, 'template-batch-user-ppu.xlsx');
+}
+
+export async function parseBatchUserExcelFile(file: File): Promise<{
+  users: BatchUserImportItem[];
+  detectedSheets: string[];
+  warnings: string[];
+}> {
+  const buffer = await file.arrayBuffer();
+  const normalizedBytes = normalizeZip64DataDescriptors(buffer);
+  const wb = XLSX.read(normalizedBytes, {
+    type: 'array',
+    cellDates: false,
+    cellFormula: false,
+    cellHTML: false,
+    cellStyles: false,
+    dense: true,
+  });
+
+  const users: BatchUserImportItem[] = [];
+  const detectedSheets: string[] = [];
+  const warnings: string[] = [];
+
+  for (const sheetName of wb.SheetNames) {
+    const lowerSheet = sheetName.trim().toLowerCase();
+    if (lowerSheet.includes('panduan') || lowerSheet.includes('guide')) {
+      continue;
+    }
+
+    const ws = wb.Sheets[sheetName];
+    const rows = extractSheetRowsWithSmartHeader(ws);
+    if (rows.length === 0) continue;
+
+    detectedSheets.push(sheetName);
+    let skipped = 0;
+
+    rows.forEach((row, idx) => {
+      const rawUser = getField(row, [
+        'user',
+        'username',
+        'userid',
+        'userlogin',
+        'akun',
+        'login',
+        'namapengguna',
+      ]);
+      const rawPassword = getField(row, [
+        'password',
+        'pasword',
+        'pass',
+        'pwd',
+        'sandi',
+        'katasandi',
+        'passw',
+        'passcode',
+      ]);
+      const rawEmail = getField(row, ['email', 'emaillogin', 'mail']);
+      const rawNo = getRawField(row, ['no', 'nomor']);
+
+      if (!rawUser && !rawPassword) {
+        skipped++;
+        return;
+      }
+
+      const parsedNo =
+        rawNo !== undefined ? parseIndonesianNumber(rawNo) : idx + 1;
+
+      users.push({
+        rowNo: parsedNo > 0 ? parsedNo : idx + 1,
+        username: normalizeAccountUsername(rawUser) || rawUser.trim(),
+        password: rawPassword,
+        email: rawEmail || undefined,
+      });
+    });
+
+    if (skipped > 0) {
+      warnings.push(
+        `Sheet "${sheetName}": ${skipped} baris kosong dilewati.`
+      );
+    }
+  }
+
+  return { users, detectedSheets, warnings };
 }

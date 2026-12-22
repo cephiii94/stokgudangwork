@@ -81,6 +81,7 @@ export interface AuthSessionUser {
   role: UserRole;
   spvName: string | null;
   canvasserName: string | null;
+  employeeCode: string | null;
 }
 
 export function normalizeUsername(raw: string): string {
@@ -132,6 +133,7 @@ export async function resolveEmailByIdentifier(
   if (!trimmed) return '';
   if (trimmed.includes('@')) return trimmed.toLowerCase();
 
+  const rawLower = trimmed.toLowerCase();
   const cleanUsername = normalizeUsername(trimmed);
   if (!cleanUsername) return '';
 
@@ -139,6 +141,8 @@ export async function resolveEmailByIdentifier(
   if (sql) {
     try {
       await ensureProfilesSchema();
+
+      // 1. Logika utama (existing): cari langsung berdasarkan username di public.profiles
       const rows = (await sql`
         SELECT email
         FROM public.profiles
@@ -148,6 +152,99 @@ export async function resolveEmailByIdentifier(
 
       if (rows[0]?.email) {
         return rows[0].email.trim().toLowerCase();
+      }
+
+      // 2. Fallback baru: cari berdasarkan ID Karyawan (misal: SF-12345 / FL-12345) di public.employees
+      let matchedEmployee: {
+        employee_code: string | null;
+        full_name: string | null;
+        username?: string | null;
+      } | null = null;
+
+      try {
+        const empRows = (await sql`
+          SELECT employee_code, full_name, username
+          FROM public.employees
+          WHERE LOWER(TRIM(COALESCE(employee_code, ''))) = ${rawLower}
+             OR LOWER(TRIM(COALESCE(employee_code, ''))) = ${cleanUsername}
+          ORDER BY CASE status WHEN 'aktif' THEN 0 ELSE 1 END ASC, updated_at DESC
+          LIMIT 1
+        `) as Array<{
+          employee_code: string | null;
+          full_name: string | null;
+          username: string | null;
+        }>;
+        matchedEmployee = empRows[0] ?? null;
+      } catch {
+        // Fallback aman jika tabel public.employees belum memiliki kolom username
+        try {
+          const empRowsFallback = (await sql`
+            SELECT employee_code, full_name
+            FROM public.employees
+            WHERE LOWER(TRIM(COALESCE(employee_code, ''))) = ${rawLower}
+               OR LOWER(TRIM(COALESCE(employee_code, ''))) = ${cleanUsername}
+            ORDER BY CASE status WHEN 'aktif' THEN 0 ELSE 1 END ASC, updated_at DESC
+            LIMIT 1
+          `) as Array<{
+            employee_code: string | null;
+            full_name: string | null;
+          }>;
+          matchedEmployee = empRowsFallback[0] ?? null;
+        } catch {
+          // Abaikan jika tabel public.employees belum dibuat
+        }
+      }
+
+      if (matchedEmployee) {
+        const empUsername = matchedEmployee.username
+          ? normalizeUsername(matchedEmployee.username)
+          : '';
+        const empFullName = (matchedEmployee.full_name ?? '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .toLowerCase();
+
+        // 2a. Cocokkan melalui username yang tercatat pada baris karyawan
+        if (empUsername) {
+          const byEmpUsername = (await sql`
+            SELECT email
+            FROM public.profiles
+            WHERE LOWER(username) = ${empUsername}
+            LIMIT 1
+          `) as Array<{ email: string | null }>;
+
+          if (byEmpUsername[0]?.email) {
+            return byEmpUsername[0].email.trim().toLowerCase();
+          }
+        }
+
+        // 2b. Cocokkan melalui nama karyawan (canvasser_name / spv_name / full_name)
+        if (empFullName) {
+          const byEmpName = (await sql`
+            SELECT email
+            FROM public.profiles
+            WHERE LOWER(TRIM(COALESCE(canvasser_name, ''))) = ${empFullName}
+               OR LOWER(TRIM(COALESCE(spv_name, ''))) = ${empFullName}
+               OR LOWER(TRIM(COALESCE(full_name, ''))) = ${empFullName}
+            ORDER BY
+              CASE
+                WHEN LOWER(TRIM(COALESCE(canvasser_name, ''))) = ${empFullName} THEN 0
+                WHEN LOWER(TRIM(COALESCE(spv_name, ''))) = ${empFullName} THEN 1
+                ELSE 2
+              END ASC,
+              updated_at DESC
+            LIMIT 1
+          `) as Array<{ email: string | null }>;
+
+          if (byEmpName[0]?.email) {
+            return byEmpName[0].email.trim().toLowerCase();
+          }
+        }
+
+        // 2c. Jika karyawan punya username namun belum ada baris profiles, fallback ke email internalnya
+        if (empUsername) {
+          return usernameToInternalEmail(empUsername);
+        }
       }
     } catch (err) {
       console.warn('[resolveEmailByIdentifier warning]', err);
@@ -176,6 +273,7 @@ export async function getServerSessionUser(): Promise<AuthSessionUser | null> {
     let role: AuthSessionUser['role'] = defaultRole;
     let spvName: string | null = null;
     let canvasserName: string | null = null;
+    let employeeCode: string | null = null;
 
     const sql = getNeonSql();
     if (sql) {
@@ -214,6 +312,46 @@ export async function getServerSessionUser(): Promise<AuthSessionUser | null> {
       role = 'admin';
     }
 
+    // Lengkapi ID Karyawan (misal SF-26116243 Canvasser / FL-26116248 Promotor) & fallback canvasserName dari Database Karyawan
+    if (role === 'canvasser') {
+      if (sql) {
+        const cleanUser = username ? normalizeUsername(username) : '';
+        const cleanCanv = (canvasserName || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .toLowerCase();
+        if (cleanUser || cleanCanv) {
+          try {
+            const empRows = (await sql`
+              SELECT employee_code, full_name
+              FROM public.employees
+              WHERE (${cleanUser} <> '' AND (
+                      LOWER(TRIM(COALESCE(username, ''))) = ${cleanUser}
+                      OR LOWER(TRIM(COALESCE(employee_code, ''))) = ${cleanUser}
+                    ))
+                 OR (${cleanCanv} <> '' AND LOWER(TRIM(full_name)) = ${cleanCanv})
+              ORDER BY CASE status WHEN 'aktif' THEN 0 ELSE 1 END ASC, updated_at DESC
+              LIMIT 1
+            `) as Array<{
+              employee_code: string | null;
+              full_name: string | null;
+            }>;
+            if (empRows[0]) {
+              employeeCode = empRows[0].employee_code?.trim() || null;
+              if (!canvasserName && empRows[0].full_name?.trim()) {
+                canvasserName = empRows[0].full_name.trim();
+              }
+            }
+          } catch {
+            // Abaikan jika tabel public.employees belum dibuat/dimigrasi
+          }
+        }
+      }
+      if (!employeeCode && username && /^(?:fl|sf)[-_]/i.test(username)) {
+        employeeCode = username.toUpperCase();
+      }
+    }
+
     return {
       id: user.id,
       username,
@@ -222,6 +360,7 @@ export async function getServerSessionUser(): Promise<AuthSessionUser | null> {
       role,
       spvName,
       canvasserName,
+      employeeCode,
     };
   } catch (err) {
     console.error('[Neon Auth getSession error]', err);

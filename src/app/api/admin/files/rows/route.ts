@@ -207,6 +207,11 @@ export async function PATCH(request: NextRequest) {
     if (result.updatedCount > 0) summaryParts.push(`${result.updatedCount} diubah`);
     if (result.createdCount > 0) summaryParts.push(`${result.createdCount} ditambah`);
     if (result.deletedCount > 0) summaryParts.push(`${result.deletedCount} dihapus`);
+    if (result.matchedPreUploadsCount > 0) {
+      summaryParts.push(
+        `${result.matchedPreUploadsCount} bukti upload otomatis match`
+      );
+    }
     const summaryText =
       summaryParts.length > 0 ? summaryParts.join(', ') : 'tidak ada perubahan';
     const message = `Edit isi file "${rootFile.fileName}" berhasil (${summaryText}).`;

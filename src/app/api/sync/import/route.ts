@@ -140,12 +140,16 @@ export async function POST(request: NextRequest) {
         createdById: auth.userId ?? null,
         createdByName: auth.userName || 'Admin',
       });
+      const matchNote =
+        paymentResult.matchedPreUploadsCount > 0
+          ? `, ${paymentResult.matchedPreUploadsCount} bukti upload otomatis match (${paymentResult.matchedPaymentRowsCount} baris)`
+          : '';
       summaryParts.push(
         `${paymentResult.totalProcessed} payment (${paymentResult.insertedCount} baru, ${paymentResult.updatedCount} update${
           paymentResult.removedCount > 0
             ? `, ${paymentResult.removedCount} dihapus`
             : ''
-        })`
+        }${matchNote})`
       );
     }
 

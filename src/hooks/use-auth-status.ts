@@ -1,7 +1,11 @@
 'use client';
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { ExcelUploadFile, SyncLogEntry } from '@/types/stock';
+import type {
+  BatchUserImportItem,
+  ExcelUploadFile,
+  SyncLogEntry,
+} from '@/types/stock';
 
 export type AppUserRole = 'admin' | 'supervisor' | 'canvasser' | 'guest';
 
@@ -19,6 +23,7 @@ export interface AuthStatusResponse {
     role: AppUserRole;
     spvName: string | null;
     canvasserName: string | null;
+    employeeCode?: string | null;
   } | null;
 }
 
@@ -288,6 +293,94 @@ export function useDeleteAdminUser() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['admin-users'] });
+    },
+  });
+}
+
+export interface BatchUserImportRowResult {
+  rowNo: number;
+  username: string;
+  email: string;
+  fullName: string;
+  role: AppUserRole | null;
+  spvName: string;
+  canvasserName: string;
+  matchedEmployee: {
+    employeeCode: string;
+    fullName: string;
+    position: string;
+    spvName: string;
+    matchedBy: 'username' | 'employee_code';
+  } | null;
+  status: 'created' | 'updated' | 'skipped' | 'failed';
+  message: string;
+}
+
+export interface BatchUserImportResponse {
+  ok: boolean;
+  totalProcessed: number;
+  createdCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  matchedEmployeeCount: number;
+  results: BatchUserImportRowResult[];
+  message: string;
+}
+
+export function useBatchImportAdminUsers() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (payload: {
+      users: BatchUserImportItem[];
+      mode?: 'skip_existing' | 'update_existing';
+      onlyMatchedEmployees?: boolean;
+      fileName?: string;
+      fileSize?: number;
+    }) => {
+      const res = await fetch('/api/admin/users/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json.error || 'Gagal mengimpor batch akun user');
+      }
+      return json as BatchUserImportResponse;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['admin-users'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-employees'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-sync-logs'] });
+    },
+  });
+}
+
+export function useSyncUsersWithEmployees() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async () => {
+      const res = await fetch('/api/admin/users/batch', {
+        method: 'PATCH',
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(
+          json.error || 'Gagal menyinkronkan user dengan Database Karyawan'
+        );
+      }
+      return json as {
+        ok: boolean;
+        syncedCount: number;
+        matchedProfilesCount: number;
+        totalProfilesChecked: number;
+        message: string;
+      };
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['admin-users'] });
+      queryClient.invalidateQueries({ queryKey: ['auth-status'] });
     },
   });
 }

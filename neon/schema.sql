@@ -184,6 +184,69 @@ CREATE INDEX IF NOT EXISTS idx_payments_canvasser_id ON public.payments (canvass
 CREATE INDEX IF NOT EXISTS idx_payments_status ON public.payments (status);
 CREATE INDEX IF NOT EXISTS idx_payments_source_file ON public.payments (source_file_id);
 
+-- 10b. Standalone / Pre-Upload Bukti Payment (tersimpan meski Excel belum di-upload, auto-match saat Excel masuk)
+CREATE TABLE IF NOT EXISTS public.payment_uploads (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  kode TEXT NOT NULL UNIQUE,           -- contoh: UPL-20261220-001-ABCD
+  target_date DATE NOT NULL,           -- Peruntukan Tanggal (dicocokkan dengan public.payments.tanggal)
+  spv TEXT DEFAULT '',
+  canvasser_id TEXT DEFAULT '',
+  canvasser_name TEXT NOT NULL,        -- Nama Canvasser (dicocokkan dengan public.payments.canvasser_name/id)
+  sender_name TEXT NOT NULL,           -- Nama Pengirim (wajib)
+  transfer_date DATE NOT NULL,         -- Tanggal Transfer (default mengikuti target_date)
+  catatan TEXT DEFAULT '',
+  resi_key TEXT NOT NULL,              -- object key di bucket cloudra.id S3 atau lokal
+  resi_filename TEXT NOT NULL,
+  resi_mime_type TEXT NOT NULL,
+  resi_size INTEGER NOT NULL DEFAULT 0,
+  resi_storage TEXT NOT NULL DEFAULT 's3',
+  match_status TEXT NOT NULL DEFAULT 'menunggu_excel', -- 'menunggu_excel' | 'matched'
+  matched_at TIMESTAMPTZ,
+  matched_count INTEGER NOT NULL DEFAULT 0,
+  created_by TEXT REFERENCES public.profiles(id) ON DELETE SET NULL,
+  created_by_name TEXT DEFAULT 'User',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_payment_uploads_date_status
+  ON public.payment_uploads (target_date DESC, match_status);
+CREATE INDEX IF NOT EXISTS idx_payment_uploads_canvasser
+  ON public.payment_uploads (LOWER(canvasser_name));
+CREATE INDEX IF NOT EXISTS idx_payment_uploads_spv
+  ON public.payment_uploads (spv);
+CREATE INDEX IF NOT EXISTS idx_payment_uploads_resi_key
+  ON public.payment_uploads (resi_key);
+
+-- 10c. Master Database Karyawan (Canvasser, SPV, Admin, Gudang)
+CREATE TABLE IF NOT EXISTS public.employees (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  employee_code TEXT DEFAULT '',          -- ID Karyawan / Canvasser ID (misal FL-26116248)
+  full_name TEXT NOT NULL,                -- Nama Lengkap Karyawan
+  position TEXT NOT NULL DEFAULT 'Canvasser', -- Jabatan: Canvasser, Supervisor, Admin, Gudang, dll
+  spv_name TEXT DEFAULT '',               -- Nama SPV (untuk Canvasser)
+  phone TEXT DEFAULT '',                  -- No. HP / WhatsApp
+  username TEXT DEFAULT '',               -- Username login akun (untuk auto-match Kelola User)
+  status TEXT NOT NULL DEFAULT 'aktif',   -- 'aktif' | 'nonaktif'
+  join_date DATE,                         -- Tanggal masuk (opsional)
+  notes TEXT DEFAULT '',                  -- Catatan tambahan
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_employees_name_lower
+  ON public.employees (LOWER(full_name));
+CREATE INDEX IF NOT EXISTS idx_employees_code_lower
+  ON public.employees (LOWER(employee_code))
+  WHERE employee_code IS NOT NULL AND employee_code <> '';
+CREATE INDEX IF NOT EXISTS idx_employees_username_lower
+  ON public.employees (LOWER(username))
+  WHERE username IS NOT NULL AND username <> '';
+CREATE INDEX IF NOT EXISTS idx_employees_spv
+  ON public.employees (spv_name);
+CREATE INDEX IF NOT EXISTS idx_employees_status
+  ON public.employees (status);
+
 -- 11. Announcements (Pengumuman Pusat Informasi)
 CREATE TABLE IF NOT EXISTS public.announcements (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

@@ -5,6 +5,10 @@ import {
   saveStockOpname,
 } from '@/lib/data/stock-service';
 import { getServerSessionUser } from '@/lib/auth/server';
+import {
+  buildCanvasserScope,
+  isLocationOwnedByCanvasser,
+} from '@/lib/auth/canvasser-scope';
 import { isGuestSession } from '@/lib/auth/guest';
 import { isNeonAuthConfigured } from '@/lib/db/config';
 import type { StockOpnameItem } from '@/types/stock';
@@ -27,6 +31,20 @@ export async function GET(request: NextRequest) {
     const { searchParams } = new URL(request.url);
     const date = searchParams.get('date') || undefined;
     const location = searchParams.get('location') || undefined;
+
+    if (user?.role === 'canvasser') {
+      const scope = buildCanvasserScope(user);
+      if (!scope.hasIdentity) {
+        return NextResponse.json({ records: [], storage: 'neon' });
+      }
+      const result = await listStockOpnames({ date });
+      return NextResponse.json({
+        ...result,
+        records: result.records.filter((r) =>
+          isLocationOwnedByCanvasser(scope, r.location)
+        ),
+      });
+    }
 
     const result = await listStockOpnames({ date, location });
     return NextResponse.json(result);
@@ -93,10 +111,39 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    let resolvedLocation = body.location.trim();
+
+    if (user?.role === 'canvasser') {
+      const scope = buildCanvasserScope(user);
+      if (!scope.hasIdentity || !scope.canonicalName) {
+        return NextResponse.json(
+          {
+            error:
+              'Profil Canvasser Anda belum dikaitkan dengan nama Canvasser. Hubungi Admin untuk melengkapi profil Anda.',
+          },
+          { status: 403 }
+        );
+      }
+      if (body.id) {
+        const existingList = await listStockOpnames();
+        const existing = existingList.records.find((r) => r.id === body.id);
+        if (existing && !isLocationOwnedByCanvasser(scope, existing.location)) {
+          return NextResponse.json(
+            {
+              error:
+                'Akses ditolak. Akun Canvasser hanya dapat mengubah laporan SO miliknya sendiri.',
+            },
+            { status: 403 }
+          );
+        }
+      }
+      resolvedLocation = scope.canonicalName;
+    }
+
     const result = await saveStockOpname({
       id: body.id,
       date: body.date,
-      location: body.location,
+      location: resolvedLocation,
       catatanUmum: body.catatanUmum,
       createdById: user?.id ?? null,
       createdByName: user?.name || body.createdByName || 'Admin',
@@ -143,6 +190,21 @@ export async function DELETE(request: NextRequest) {
         { error: 'Parameter id wajib diberikan.' },
         { status: 400 }
       );
+    }
+
+    if (user?.role === 'canvasser') {
+      const scope = buildCanvasserScope(user);
+      const existingList = await listStockOpnames();
+      const existing = existingList.records.find((r) => r.id === id);
+      if (!existing || !isLocationOwnedByCanvasser(scope, existing.location)) {
+        return NextResponse.json(
+          {
+            error:
+              'Akses ditolak. Akun Canvasser hanya dapat menghapus laporan SO miliknya sendiri.',
+          },
+          { status: 403 }
+        );
+      }
     }
 
     const result = await deleteStockOpname(id);

@@ -10,7 +10,7 @@ export async function POST(request: NextRequest) {
 
     if (!identifier) {
       return NextResponse.json(
-        { error: 'Username atau email wajib diisi.' },
+        { error: 'ID Karyawan, username, atau email wajib diisi.' },
         { status: 400 }
       );
     }
@@ -18,7 +18,7 @@ export async function POST(request: NextRequest) {
     const email = await resolveEmailByIdentifier(identifier);
     if (!email) {
       return NextResponse.json(
-        { error: 'Format username atau email tidak valid.' },
+        { error: 'Format ID Karyawan, username, atau email tidak valid.' },
         { status: 400 }
       );
     }
@@ -27,7 +27,7 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     console.error('[API /api/auth/resolve-username POST]', error);
     return NextResponse.json(
-      { error: 'Gagal memproses username.' },
+      { error: 'Gagal memproses ID Karyawan atau username.' },
       { status: 500 }
     );
   }

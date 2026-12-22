@@ -75,7 +75,33 @@ export interface StockOpnameRecord {
   items: StockOpnameItem[];
 }
 
-export type PaymentStatus = 'belum_upload' | 'sudah_upload';
+export type PaymentStatus = 'belum_upload' | 'sudah_upload' | 'menunggu_excel';
+
+export type PaymentUploadMatchStatus = 'menunggu_excel' | 'matched';
+
+export interface PaymentUploadRecord {
+  id: string;
+  kode: string;
+  targetDate: string; // YYYY-MM-DD (Peruntukan Tanggal -> dicocokkan dengan PaymentRecord.date)
+  spv: string;
+  canvasserId: string;
+  canvasserName: string;
+  senderName: string;
+  transferDate: string; // YYYY-MM-DD (default = targetDate)
+  catatan: string;
+  resiKey: string;
+  resiFilename: string;
+  resiMimeType: string;
+  resiSize: number;
+  resiStorage: 's3' | 'local';
+  matchStatus: PaymentUploadMatchStatus;
+  matchedAt: string | null;
+  matchedCount: number;
+  createdById?: string | null;
+  createdByName: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
 
 export interface PaymentRecord {
   id: string;
@@ -201,4 +227,50 @@ export interface ExcelUploadFile {
   uploadCount: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export type EmployeeStatus = 'aktif' | 'nonaktif';
+
+export interface EmployeeRecord {
+  id: string;
+  employeeCode: string; // ID Karyawan / Canvasser ID (misal FL-26116248)
+  fullName: string;
+  position: string; // Canvasser, Supervisor, Admin, Gudang, dll
+  spvName: string;
+  phone: string;
+  username: string; // Username akun login untuk auto-match dengan tab Kelola User
+  status: EmployeeStatus;
+  joinDate: string | null; // YYYY-MM-DD
+  notes: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface EmployeeDirectoryItem {
+  id: string;
+  employeeCode: string;
+  fullName: string;
+  position: string;
+  spvName: string;
+  username: string;
+  status: EmployeeStatus;
+}
+
+export interface EmployeeImportItem {
+  employeeCode?: string;
+  fullName: string;
+  position?: string;
+  spvName?: string;
+  phone?: string;
+  username?: string;
+  status?: EmployeeStatus;
+  joinDate?: string | null;
+  notes?: string;
+}
+
+export interface BatchUserImportItem {
+  rowNo?: number;
+  username: string;
+  password: string;
+  email?: string;
 }

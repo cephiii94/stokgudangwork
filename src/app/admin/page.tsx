@@ -29,10 +29,14 @@ import {
   Plus,
   FilePenLine,
   Loader2,
+  Hourglass,
+  Sparkles,
+  IdCard,
 } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { AppShell } from '@/components/app-shell';
 import { AdminUsersTab } from '@/components/admin-users-tab';
+import { AdminEmployeesTab } from '@/components/admin-employees-tab';
 import { ExcelPaymentsEditorModal } from '@/components/admin/excel-payments-editor-modal';
 import {
   CanvasserSnEditorModal,
@@ -52,7 +56,12 @@ import {
   useAuthStatus,
   useDeleteExcelFile,
 } from '@/hooks/use-auth-status';
-import { useDeletePayment, usePayments } from '@/hooks/use-payments';
+import {
+  useDeletePayment,
+  useDeletePaymentUpload,
+  usePayments,
+} from '@/hooks/use-payments';
+import { useEmployees } from '@/hooks/use-employees';
 import {
   useDeleteGudangItem,
   useDeleteStockOpname,
@@ -61,6 +70,7 @@ import {
 } from '@/hooks/use-stock';
 import {
   buildPaymentRowFingerprint,
+  downloadEmployeeExcelTemplate,
   downloadExcelTemplate,
   downloadPaymentExcelTemplate,
   exportAllDataToExcel,
@@ -70,12 +80,14 @@ import {
   exportOpnameToExcel,
   parseExcelOrCsvFile,
 } from '@/lib/excel';
+import { doesUploadMatchPaymentRow } from '@/lib/payment-match';
 import { cn, formatNumber, formatRupiah } from '@/lib/utils';
 import type {
   CanvasserProductGroup,
   ExcelUploadFile,
   GudangItem,
   PaymentRecord,
+  PaymentUploadRecord,
   StockOpnameRecord,
   SyncMode,
   SyncPayload,
@@ -89,6 +101,7 @@ type AdminTab =
   | 'canvasser'
   | 'opname'
   | 'logs'
+  | 'employees'
   | 'users';
 
 interface AdminPaymentRecapGroup {
@@ -102,12 +115,45 @@ interface AdminPaymentRecapGroup {
   records: PaymentRecord[];
   totalNominal: number;
   uploadedCount: number;
-  status: 'sudah_upload' | 'belum_upload';
+  status: 'sudah_upload' | 'belum_upload' | 'menunggu_excel';
   isPartialUpload: boolean;
+  isPreUpload: boolean;
+  preUpload: PaymentUploadRecord | null;
   primaryResiRecord: PaymentRecord | null;
   senderName: string;
   transferDate: string | null;
   firstRowNo: number | null;
+}
+
+function uploadToAdminSyntheticRecord(u: PaymentUploadRecord): PaymentRecord {
+  return {
+    id: u.id,
+    kode: u.kode,
+    rowNo: null,
+    date: u.targetDate,
+    spv: u.spv,
+    canvasserId: u.canvasserId,
+    canvasserName: u.canvasserName,
+    productId: '',
+    productName: 'Menunggu Data Excel',
+    totalProduct: 0,
+    metode: 'Transfer Bank',
+    nominal: 0,
+    status: 'menunggu_excel',
+    senderName: u.senderName,
+    transferDate: u.transferDate,
+    catatan: u.catatan,
+    sourceFileId: null,
+    sourceFileName: '',
+    resiKey: u.resiKey,
+    resiFilename: u.resiFilename,
+    resiMimeType: u.resiMimeType,
+    resiSize: u.resiSize,
+    resiStorage: u.resiStorage,
+    createdByName: u.createdByName,
+    createdAt: u.createdAt,
+    updatedAt: u.updatedAt,
+  };
 }
 
 const TAB_CONFIG: Array<{
@@ -117,6 +163,7 @@ const TAB_CONFIG: Array<{
 }> = [
   { id: 'logs', label: 'File Excel Root', icon: FolderOpen },
   { id: 'payment', label: 'Payment & Resi', icon: ReceiptText },
+  { id: 'employees', label: 'Database Karyawan', icon: IdCard },
   { id: 'users', label: 'Kelola User', icon: UserCog },
   { id: 'gudang', label: 'Stok Gudang', icon: Warehouse },
   { id: 'canvasser', label: 'SN Canvasser', icon: Users },
@@ -198,7 +245,9 @@ export default function AdminDataPage() {
     isFetching: syncLogsFetching,
     refetch: refetchSyncLogs,
   } = useAdminSyncLogs(Boolean(isAdmin));
+  const { data: employeeData } = useEmployees(Boolean(isAdmin));
   const deletePaymentMutation = useDeletePayment();
+  const deletePaymentUploadMutation = useDeletePaymentUpload();
   const deleteExcelFileMutation = useDeleteExcelFile();
   const deleteGudangMutation = useDeleteGudangItem();
   const deleteOpnameMutation = useDeleteStockOpname();
@@ -208,7 +257,7 @@ export default function AdminDataPage() {
   const [selectedFileId, setSelectedFileId] = useState<string>('All');
   const [paymentSpvFilter, setPaymentSpvFilter] = useState('All');
   const [paymentStatusFilter, setPaymentStatusFilter] = useState<
-    'All' | 'belum_upload' | 'sudah_upload'
+    'All' | 'belum_upload' | 'sudah_upload' | 'menunggu_excel'
   >('All');
 
   // Direct row & Excel file editor modals state
@@ -245,6 +294,10 @@ export default function AdminDataPage() {
     () => paymentData?.records ?? [],
     [paymentData?.records]
   );
+  const pendingUploads = useMemo(
+    () => paymentData?.pendingUploads ?? [],
+    [paymentData?.pendingUploads]
+  );
   const gudangSummary = useMemo(
     () => stockData?.gudangSummary ?? [],
     [stockData?.gudangSummary]
@@ -260,6 +313,10 @@ export default function AdminDataPage() {
   const excelFiles = useMemo(
     () => excelFilesData?.files ?? [],
     [excelFilesData?.files]
+  );
+  const employees = useMemo(
+    () => employeeData?.employees ?? [],
+    [employeeData?.employees]
   );
   const syncLogs = useMemo(() => logData?.logs ?? [], [logData?.logs]);
 
@@ -375,6 +432,34 @@ export default function AdminDataPage() {
       (stagedPayload.opnameItems?.length ?? 0)
     );
   }, [stagedPayload, effectivePaymentsToSync]);
+
+  // Deteksi berapa banyak bukti payment berstatus "Menunggu Excel" yang akan otomatis match dengan file Excel ini
+  const stagedAutoMatchPreview = useMemo(() => {
+    if (
+      effectivePaymentsToSync.length === 0 ||
+      pendingUploads.length === 0
+    ) {
+      return {
+        matchedUploads: [] as PaymentUploadRecord[],
+        matchedRowCount: 0,
+      };
+    }
+
+    const matchedUploads: PaymentUploadRecord[] = [];
+    let matchedRowCount = 0;
+
+    for (const u of pendingUploads) {
+      const hits = effectivePaymentsToSync.filter((row) =>
+        doesUploadMatchPaymentRow(u, row)
+      );
+      if (hits.length > 0) {
+        matchedUploads.push(u);
+        matchedRowCount += hits.length;
+      }
+    }
+
+    return { matchedUploads, matchedRowCount };
+  }, [effectivePaymentsToSync, pendingUploads]);
 
   const selectedFileRecord = useMemo(
     () => excelFiles.find((f) => f.id === selectedFileId) ?? null,
@@ -506,6 +591,19 @@ export default function AdminDataPage() {
           );
         },
       });
+    }
+
+    if (group.isPreUpload && group.preUpload) {
+      const targetUpload = group.preUpload;
+      items.push({
+        id: 'delete-preupload',
+        label: 'Hapus Bukti Upload',
+        icon: <Trash2 className="h-3.5 w-3.5" />,
+        variant: 'danger',
+        dividerBefore: items.length > 0,
+        onClick: () => void handleDeletePreUpload(targetUpload),
+      });
+      return items;
     }
 
     if (group.records.length === 1) {
@@ -645,19 +743,42 @@ export default function AdminDataPage() {
     for (const p of payments) {
       if (p.spv) set.add(p.spv);
     }
+    for (const u of pendingUploads) {
+      if (u.spv) set.add(u.spv);
+    }
+    for (const e of employees) {
+      if (e.spvName) set.add(e.spvName);
+      if (e.position.toLowerCase().includes('supervisor') && e.fullName) {
+        set.add(e.fullName);
+      }
+    }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [payments]);
+  }, [payments, pendingUploads, employees]);
 
   const canvasserOptions = useMemo(() => {
     const set = new Set<string>();
+    for (const e of employees) {
+      if (
+        e.status === 'aktif' &&
+        e.fullName &&
+        !e.position.toLowerCase().includes('supervisor') &&
+        !e.position.toLowerCase().includes('admin') &&
+        !e.position.toLowerCase().includes('gudang')
+      ) {
+        set.add(e.fullName);
+      }
+    }
     for (const p of payments) {
       if (p.canvasserName) set.add(p.canvasserName);
+    }
+    for (const u of pendingUploads) {
+      if (u.canvasserName) set.add(u.canvasserName);
     }
     for (const c of canvasserProducts) {
       if (c.canvasser) set.add(c.canvasser);
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [payments, canvasserProducts]);
+  }, [employees, payments, pendingUploads, canvasserProducts]);
 
   const filteredPaymentRecaps = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -701,6 +822,8 @@ export default function AdminDataPage() {
           uploadedCount: rec.status === 'sudah_upload' ? 1 : 0,
           status: rec.status === 'sudah_upload' ? 'sudah_upload' : 'belum_upload',
           isPartialUpload: false,
+          isPreUpload: false,
+          preUpload: null,
           primaryResiRecord: rec.resiKey ? rec : null,
           senderName: rec.senderName || '',
           transferDate: rec.transferDate ?? null,
@@ -733,7 +856,7 @@ export default function AdminDataPage() {
       }
     }
 
-    const groups = Array.from(map.values()).map((g) => {
+    const groups: AdminPaymentRecapGroup[] = Array.from(map.values()).map((g) => {
       const allUploaded =
         g.records.length > 0 && g.uploadedCount === g.records.length;
       const isPartial =
@@ -747,8 +870,50 @@ export default function AdminDataPage() {
       };
     });
 
+    // Sertakan bukti upload mandiri (Menunggu Excel) saat tidak memfilter file Excel tertentu
+    if (selectedFileId === 'All') {
+      for (const u of pendingUploads) {
+        if (paymentSpvFilter !== 'All' && u.spv !== paymentSpvFilter) {
+          continue;
+        }
+        if (q) {
+          const hit =
+            u.spv.toLowerCase().includes(q) ||
+            u.canvasserName.toLowerCase().includes(q) ||
+            u.canvasserId.toLowerCase().includes(q) ||
+            u.senderName.toLowerCase().includes(q) ||
+            u.kode.toLowerCase().includes(q) ||
+            u.targetDate.includes(q) ||
+            'menunggu excel'.includes(q);
+          if (!hit) continue;
+        }
+        const synthetic = uploadToAdminSyntheticRecord(u);
+        groups.push({
+          groupKey: `preupload::${u.id}`,
+          date: u.targetDate,
+          spv: u.spv || '',
+          canvasserId: u.canvasserId || '',
+          canvasserName: u.canvasserName,
+          sourceFileId: null,
+          sourceFileName: '',
+          records: [synthetic],
+          totalNominal: 0,
+          uploadedCount: 0,
+          status: 'menunggu_excel',
+          isPartialUpload: false,
+          isPreUpload: true,
+          preUpload: u,
+          primaryResiRecord: synthetic,
+          senderName: u.senderName,
+          transferDate: u.transferDate,
+          firstRowNo: null,
+        });
+      }
+    }
+
     groups.sort((a, b) => {
       if (a.date !== b.date) return b.date.localeCompare(a.date);
+      if (a.isPreUpload !== b.isPreUpload) return a.isPreUpload ? -1 : 1;
       const noA = a.firstRowNo ?? 999999;
       const noB = b.firstRowNo ?? 999999;
       if (noA !== noB) return noA - noB;
@@ -759,6 +924,7 @@ export default function AdminDataPage() {
     return groups.filter((g) => g.status === paymentStatusFilter);
   }, [
     payments,
+    pendingUploads,
     searchQuery,
     selectedFileId,
     paymentSpvFilter,
@@ -771,13 +937,19 @@ export default function AdminDataPage() {
   );
 
   const paymentRecapStats = useMemo(() => {
-    const uploaded = filteredPaymentRecaps.filter(
-      (g) => g.status === 'sudah_upload'
-    ).length;
+    let uploaded = 0;
+    let notUploaded = 0;
+    let waitingExcel = 0;
+    for (const g of filteredPaymentRecaps) {
+      if (g.status === 'sudah_upload') uploaded++;
+      else if (g.status === 'menunggu_excel') waitingExcel++;
+      else notUploaded++;
+    }
     return {
       total: filteredPaymentRecaps.length,
       uploaded,
-      notUploaded: filteredPaymentRecaps.length - uploaded,
+      notUploaded,
+      waitingExcel,
     };
   }, [filteredPaymentRecaps]);
 
@@ -982,6 +1154,33 @@ export default function AdminDataPage() {
     }
   };
 
+  const handleDeletePreUpload = async (upload: PaymentUploadRecord) => {
+    const ok = await confirm({
+      title: 'Hapus Bukti Payment (Menunggu Excel)?',
+      description: `Bukti payment milik "${upload.canvasserName}" untuk tanggal ${upload.targetDate} (Pengirim: ${upload.senderName}) akan dihapus permanen.`,
+      details:
+        'File bukti yang belum match dengan data Excel akan dihapus dari database & Object Storage.',
+      confirmLabel: 'Ya, Hapus Bukti',
+      cancelLabel: 'Batal',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    try {
+      await deletePaymentUploadMutation.mutateAsync(upload.id);
+      showToast(
+        `Bukti upload ${upload.canvasserName} (${upload.targetDate}) dihapus.`,
+        'success'
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'Gagal menghapus bukti upload payment.',
+        'error'
+      );
+    }
+  };
+
   const handleDeletePaymentRow = async (id: string, label: string) => {
     const ok = await confirm({
       title: 'Hapus Baris Payment?',
@@ -1167,6 +1366,20 @@ export default function AdminDataPage() {
           </button>
           <button
             type="button"
+            onClick={() => {
+              downloadEmployeeExcelTemplate();
+              showToast(
+                'Template "template-database-karyawan-ppu.xlsx" berhasil diunduh.',
+                'success'
+              );
+            }}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-2.5 py-2 font-semibold text-[var(--text-primary)] transition hover:border-[var(--brand-primary)] sm:px-3 sm:py-1.5"
+          >
+            <Download className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
+            <span className="truncate">Template Karyawan</span>
+          </button>
+          <button
+            type="button"
             onClick={downloadExcelTemplate}
             className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-2.5 py-2 font-semibold text-[var(--text-primary)] transition hover:border-[var(--brand-primary)] sm:px-3 sm:py-1.5"
           >
@@ -1309,6 +1522,18 @@ export default function AdminDataPage() {
                   )}
                 >
                   {excelFiles.length}
+                </span>
+              )}
+              {tab.id === 'employees' && employees.length > 0 && (
+                <span
+                  className={cn(
+                    'rounded-full px-1.5 py-0.5 text-[10px] font-bold',
+                    active
+                      ? 'bg-white/20 text-white'
+                      : 'bg-[var(--brand-primary)]/10 text-[var(--brand-primary)]'
+                  )}
+                >
+                  {employees.length}
                 </span>
               )}
             </button>
@@ -1486,6 +1711,34 @@ export default function AdminDataPage() {
                       data dari file ini sesuai isi Excel terbaru (bukti resi
                       yang sudah ter-upload pada baris yang cocok tetap aman,
                       dan data dari file Excel lain tidak terganggu).
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {stagedAutoMatchPreview.matchedUploads.length > 0 && (
+                <div className="mt-3 flex items-start gap-2 rounded-xl border border-sky-300 bg-sky-50 px-3 py-2.5 text-[11px] text-sky-900 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-200">
+                  <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" />
+                  <div className="min-w-0">
+                    <p className="font-bold">
+                      {stagedAutoMatchPreview.matchedUploads.length} Bukti
+                      Payment (Menunggu Excel) Siap Otomatis Match!
+                    </p>
+                    <p className="mt-0.5 opacity-90">
+                      Menyimpan file Excel ini akan otomatis mencocokkan &amp;
+                      menempelkan bukti resi ke{' '}
+                      <strong>
+                        {stagedAutoMatchPreview.matchedRowCount} baris produk
+                      </strong>{' '}
+                      (
+                      {stagedAutoMatchPreview.matchedUploads
+                        .slice(0, 3)
+                        .map((u) => `${u.canvasserName} · ${u.targetDate}`)
+                        .join(', ')}
+                      {stagedAutoMatchPreview.matchedUploads.length > 3
+                        ? `, +${stagedAutoMatchPreview.matchedUploads.length - 3} lainnya`
+                        : ''}
+                      ).
                     </p>
                   </div>
                 </div>
@@ -1801,7 +2054,9 @@ export default function AdminDataPage() {
       )}
 
       {/* Search & Filter Toolbar for Live Data Tables (Mobile-friendly stack, Desktop inline) */}
-      {activeTab !== 'logs' && activeTab !== 'users' && (
+      {activeTab !== 'logs' &&
+        activeTab !== 'users' &&
+        activeTab !== 'employees' && (
         <div className="mb-4 flex flex-col gap-2.5 md:flex-row md:flex-wrap md:items-center md:justify-between md:gap-3">
           <div className="relative w-full md:max-w-md md:flex-1">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
@@ -1852,7 +2107,11 @@ export default function AdminDataPage() {
                 value={paymentStatusFilter}
                 onChange={(e) =>
                   setPaymentStatusFilter(
-                    e.target.value as 'All' | 'belum_upload' | 'sudah_upload'
+                    e.target.value as
+                      | 'All'
+                      | 'belum_upload'
+                      | 'sudah_upload'
+                      | 'menunggu_excel'
                   )
                 }
                 className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)] md:w-auto"
@@ -1860,6 +2119,7 @@ export default function AdminDataPage() {
                 <option value="All">Semua Status</option>
                 <option value="belum_upload">Belum Upload</option>
                 <option value="sudah_upload">Sudah Upload</option>
+                <option value="menunggu_excel">Menunggu Excel</option>
               </select>
             </div>
           )}
@@ -1896,6 +2156,15 @@ export default function AdminDataPage() {
                 <span className="font-semibold text-amber-600 dark:text-amber-400">
                   {paymentRecapStats.notUploaded} Belum Upload
                 </span>
+                {paymentRecapStats.waitingExcel > 0 && (
+                  <>
+                    {' '}
+                    •{' '}
+                    <span className="font-semibold text-sky-600 dark:text-sky-400">
+                      {paymentRecapStats.waitingExcel} Menunggu Excel
+                    </span>
+                  </>
+                )}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1945,6 +2214,8 @@ export default function AdminDataPage() {
                       ? `Status: ${
                           paymentStatusFilter === 'sudah_upload'
                             ? 'Sudah Upload'
+                            : paymentStatusFilter === 'menunggu_excel'
+                            ? 'Menunggu Excel'
                             : 'Belum Upload'
                         }`
                       : '',
@@ -1991,6 +2262,11 @@ export default function AdminDataPage() {
                           <CheckCircle2 className="h-3 w-3" />
                           Sudah Upload
                         </span>
+                      ) : group.status === 'menunggu_excel' ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2.5 py-0.5 text-[10px] font-semibold text-sky-800 dark:bg-sky-900/40 dark:text-sky-300">
+                          <Hourglass className="h-3 w-3" />
+                          Menunggu Excel
+                        </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
                           <Clock className="h-3 w-3" />
@@ -2016,9 +2292,15 @@ export default function AdminDataPage() {
                         {group.spv ? ` • SPV: ${group.spv}` : ''}
                       </p>
                     </div>
-                    <p className="shrink-0 text-sm font-extrabold text-[var(--text-primary)]">
-                      {formatRupiah(group.totalNominal)}
-                    </p>
+                    {group.isPreUpload ? (
+                      <p className="shrink-0 text-xs font-semibold italic text-sky-700 dark:text-sky-300">
+                        Menunggu Excel
+                      </p>
+                    ) : (
+                      <p className="shrink-0 text-sm font-extrabold text-[var(--text-primary)]">
+                        {formatRupiah(group.totalNominal)}
+                      </p>
+                    )}
                   </div>
 
                   {(group.senderName || group.transferDate) && (
@@ -2091,7 +2373,13 @@ export default function AdminDataPage() {
                         {group.canvasserName}
                       </td>
                       <td className="whitespace-nowrap px-3 py-2.5 text-right font-semibold text-[var(--text-primary)]">
-                        {formatRupiah(group.totalNominal)}
+                        {group.isPreUpload ? (
+                          <span className="text-[11px] font-normal italic text-[var(--text-muted)]">
+                            Menunggu Excel
+                          </span>
+                        ) : (
+                          formatRupiah(group.totalNominal)
+                        )}
                       </td>
                       <td className="px-3 py-2.5">
                         {group.status === 'sudah_upload' ? (
@@ -2099,6 +2387,21 @@ export default function AdminDataPage() {
                             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">
                               <CheckCircle2 className="h-3 w-3" />
                               Sudah Upload
+                            </span>
+                            {(group.senderName || group.transferDate) && (
+                              <p className="mt-0.5 max-w-[180px] truncate text-[10px] text-[var(--text-muted)]">
+                                {group.senderName || '-'}
+                                {group.transferDate
+                                  ? ` • ${group.transferDate}`
+                                  : ''}
+                              </p>
+                            )}
+                          </div>
+                        ) : group.status === 'menunggu_excel' ? (
+                          <div>
+                            <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2.5 py-0.5 text-[10px] font-semibold text-sky-800 dark:bg-sky-900/40 dark:text-sky-300">
+                              <Hourglass className="h-3 w-3" />
+                              Menunggu Excel
                             </span>
                             {(group.senderName || group.transferDate) && (
                               <p className="mt-0.5 max-w-[180px] truncate text-[10px] text-[var(--text-muted)]">
@@ -3108,6 +3411,13 @@ export default function AdminDataPage() {
         </div>
       )}
       {/* ============================================================
+          TAB: DATABASE KARYAWAN (MASTER CANVASSER, SPV, ADMIN, GUDANG)
+         ============================================================ */}
+      {activeTab === 'employees' && (
+        <AdminEmployeesTab paymentSpvOptions={spvOptions} />
+      )}
+
+      {/* ============================================================
           TAB: KELOLA USER, ROLE & USERNAME
          ============================================================ */}
       {activeTab === 'users' && (
@@ -3115,6 +3425,7 @@ export default function AdminDataPage() {
           currentUserId={authStatus?.user?.id ?? null}
           spvOptions={spvOptions}
           canvasserOptions={canvasserOptions}
+          employees={employeeData?.employees ?? []}
         />
       )}
 

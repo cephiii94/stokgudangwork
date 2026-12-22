@@ -47,6 +47,12 @@ export default function StockOpnamePage() {
     (authStatus?.isGuest && !authStatus?.user) ||
       authStatus?.user?.role === 'guest'
   );
+  const isCanvasser = authStatus?.user?.role === 'canvasser';
+  const ownCanvasserLocation =
+    authStatus?.user?.canvasserName?.trim() ||
+    authStatus?.user?.name?.trim() ||
+    authStatus?.user?.employeeCode?.trim() ||
+    '';
 
   const [filterDate, setFilterDate] = useState('');
   const [filterLocation, setFilterLocation] = useState('All');
@@ -104,8 +110,11 @@ export default function StockOpnamePage() {
       const found = gudangSummary.find((p) => p.nama === productName);
       return found ? found.stok : 0;
     }
+    const locLower = locationName.trim().toLowerCase();
     const found = canvasserProducts.find(
-      (p) => p.canvasser === locationName && p.nama === productName
+      (p) =>
+        (isCanvasser || p.canvasser.trim().toLowerCase() === locLower) &&
+        p.nama === productName
     );
     return found ? found.items.filter((i) => i.status === 'Alokasi').length : 0;
   };
@@ -122,7 +131,12 @@ export default function StockOpnamePage() {
       }));
     }
 
-    const list = canvasserProducts.filter((p) => p.canvasser === locationName);
+    const locLower = locationName.trim().toLowerCase();
+    const list = isCanvasser
+      ? canvasserProducts
+      : canvasserProducts.filter(
+          (p) => p.canvasser.trim().toLowerCase() === locLower
+        );
     return list.map((p, idx) => {
       const sys = p.items.filter((i) => i.status === 'Alokasi').length;
       return {
@@ -138,11 +152,12 @@ export default function StockOpnamePage() {
 
   const openNewSoModal = () => {
     if (isGuest) return;
+    const defaultLoc = isCanvasser ? ownCanvasserLocation : 'Gudang';
     setEditingId(undefined);
     setSoDate(new Date().toISOString().slice(0, 10));
-    setSoLocation('Gudang');
+    setSoLocation(defaultLoc);
     setSoSearch('');
-    setRows(buildRowsForLocation('Gudang'));
+    setRows(buildRowsForLocation(defaultLoc));
     setFormOpen(true);
   };
 
@@ -298,24 +313,35 @@ export default function StockOpnamePage() {
             />
           </div>
 
-          <div>
-            <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-              Filter Lokasi
-            </label>
-            <select
-              value={filterLocation}
-              onChange={(e) => setFilterLocation(e.target.value)}
-              className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
-            >
-              <option value="All">Semua Lokasi</option>
-              <option value="Gudang">GUDANG UTAMA</option>
-              {canvasserNames.map((name) => (
-                <option key={name} value={name}>
-                  {name}
-                </option>
-              ))}
-            </select>
-          </div>
+          {isCanvasser ? (
+            <div>
+              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                Lokasi Saya
+              </label>
+              <div className="rounded-xl border border-[var(--brand-primary)]/30 bg-[var(--brand-primary)]/5 px-3 py-2 text-xs font-semibold text-[var(--brand-primary)]">
+                {ownCanvasserLocation || 'Akun Saya'}
+              </div>
+            </div>
+          ) : (
+            <div>
+              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                Filter Lokasi
+              </label>
+              <select
+                value={filterLocation}
+                onChange={(e) => setFilterLocation(e.target.value)}
+                className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
+              >
+                <option value="All">Semua Lokasi</option>
+                <option value="Gudang">GUDANG UTAMA</option>
+                {canvasserNames.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           {(filterDate || filterLocation !== 'All') && (
             <button
@@ -541,18 +567,24 @@ export default function StockOpnamePage() {
             <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
               Lokasi Opname
             </label>
-            <select
-              value={soLocation}
-              onChange={(e) => handleLocationChange(e.target.value)}
-              className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
-            >
-              <option value="Gudang">GUDANG UTAMA</option>
-              {canvasserNames.map((name) => (
-                <option key={name} value={name}>
-                  {name}
-                </option>
-              ))}
-            </select>
+            {isCanvasser ? (
+              <div className="w-full rounded-xl border border-[var(--brand-primary)]/30 bg-[var(--brand-primary)]/5 px-3 py-2 text-xs font-semibold text-[var(--brand-primary)]">
+                {soLocation || ownCanvasserLocation || 'Akun Saya'}
+              </div>
+            ) : (
+              <select
+                value={soLocation}
+                onChange={(e) => handleLocationChange(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
+              >
+                <option value="Gudang">GUDANG UTAMA</option>
+                {canvasserNames.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
 
           <div>

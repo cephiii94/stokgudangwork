@@ -1,7 +1,11 @@
 'use client';
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { PaymentRecord, PaymentStatus } from '@/types/stock';
+import type {
+  PaymentRecord,
+  PaymentStatus,
+  PaymentUploadRecord,
+} from '@/types/stock';
 
 export function usePayments(filters: {
   date?: string;
@@ -13,6 +17,7 @@ export function usePayments(filters: {
 }) {
   return useQuery<{
     records: PaymentRecord[];
+    pendingUploads: PaymentUploadRecord[];
     storage: 'neon' | 'local_file';
     objectStorageConfigured: boolean;
   }>({
@@ -114,6 +119,58 @@ export function useDeletePayment() {
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Gagal menghapus payment');
       return json;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['payments'] });
+    },
+  });
+}
+
+export function useSavePaymentUpload() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (formData: FormData) => {
+      const res = await fetch('/api/payments/uploads', {
+        method: 'POST',
+        body: formData,
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json.error || 'Gagal menyimpan upload bukti payment');
+      }
+      return json as {
+        upload: PaymentUploadRecord;
+        matchedImmediately: boolean;
+        matchedCount: number;
+        replacedExistingPending: boolean;
+        storage: 'neon' | 'local_file';
+      };
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['payments'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-excel-files'] });
+    },
+  });
+}
+
+export function useDeletePaymentUpload() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (id: string) => {
+      const res = await fetch(
+        `/api/payments/uploads?id=${encodeURIComponent(id)}`,
+        {
+          method: 'DELETE',
+        }
+      );
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json.error || 'Gagal menghapus upload bukti payment');
+      }
+      return json as {
+        deleted: boolean;
+        storage: 'neon' | 'local_file';
+      };
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['payments'] });

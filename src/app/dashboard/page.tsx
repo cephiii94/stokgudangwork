@@ -23,12 +23,15 @@ import {
 import { PaginationBar } from '@/components/ui/pagination-bar';
 import { QrCodeModal } from '@/components/qr-code-modal';
 import { usePagination } from '@/hooks/use-pagination';
+import { useAuthStatus } from '@/hooks/use-auth-status';
 import { useStockDataset } from '@/hooks/use-stock';
 import { exportCanvasserToExcel, exportGudangToExcel } from '@/lib/excel';
 import { cn, formatNumber } from '@/lib/utils';
 import type { SerialNumberItem } from '@/types/stock';
 
 export default function DashboardPage() {
+  const { data: authStatus } = useAuthStatus();
+  const isCanvasser = authStatus?.user?.role === 'canvasser';
   const { data, isLoading, isFetching, refetch } = useStockDataset();
   const [gudangExpanded, setGudangExpanded] = useState(true);
   const [gudangSearch, setGudangSearch] = useState('');
@@ -101,51 +104,64 @@ export default function DashboardPage() {
 
   return (
     <AppShell
-      title="Dashboard Rincian Stok"
-      subtitle="Analisa menyeluruh stok gudang, distribusi canvasser, dan export laporan Excel"
+      title={isCanvasser ? 'Dashboard Stok Saya' : 'Dashboard Rincian Stok'}
+      subtitle={
+        isCanvasser
+          ? 'Rincian alokasi, sell in, dan export data stok milik Anda sendiri'
+          : 'Analisa menyeluruh stok gudang, distribusi canvasser, dan export laporan Excel'
+      }
     >
       {/* KPI Cards */}
-      <section className="mb-7 grid grid-cols-2 gap-4 lg:grid-cols-3 xl:grid-cols-6">
-        <div className="surface-card flex items-center gap-3.5 p-4">
-          <div className="rounded-xl bg-blue-100 p-2.5 text-blue-600 dark:bg-blue-900/40 dark:text-blue-300">
-            <Warehouse className="h-5 w-5" />
-          </div>
-          <div className="min-w-0">
-            <p className="text-lg font-bold text-[var(--text-primary)]">
-              {isLoading ? '...' : formatNumber(kpi.totalGudang)}
-            </p>
-            <p className="truncate text-xs text-[var(--text-secondary)]">
-              Total Gudang
-            </p>
-          </div>
-        </div>
-
-        {Object.entries(kpi.byProvider).map(([provider, total]) => {
-          const Icon =
-            provider === 'xl'
-              ? Signal
-              : provider === 'axis'
-              ? Radio
-              : Cpu;
-          return (
-            <div
-              key={provider}
-              className="surface-card flex items-center gap-3.5 p-4"
-            >
-              <div className="rounded-xl bg-slate-100 p-2.5 text-[var(--brand-primary)] dark:bg-slate-800">
-                <Icon className="h-5 w-5" />
+      <section
+        className={cn(
+          'mb-7 grid grid-cols-2 gap-4',
+          isCanvasser ? 'sm:grid-cols-3' : 'lg:grid-cols-3 xl:grid-cols-6'
+        )}
+      >
+        {!isCanvasser && (
+          <>
+            <div className="surface-card flex items-center gap-3.5 p-4">
+              <div className="rounded-xl bg-blue-100 p-2.5 text-blue-600 dark:bg-blue-900/40 dark:text-blue-300">
+                <Warehouse className="h-5 w-5" />
               </div>
               <div className="min-w-0">
                 <p className="text-lg font-bold text-[var(--text-primary)]">
-                  {formatNumber(total)}
+                  {isLoading ? '...' : formatNumber(kpi.totalGudang)}
                 </p>
                 <p className="truncate text-xs text-[var(--text-secondary)]">
-                  Stok {provider.toUpperCase()}
+                  Total Gudang
                 </p>
               </div>
             </div>
-          );
-        })}
+
+            {Object.entries(kpi.byProvider).map(([provider, total]) => {
+              const Icon =
+                provider === 'xl'
+                  ? Signal
+                  : provider === 'axis'
+                  ? Radio
+                  : Cpu;
+              return (
+                <div
+                  key={provider}
+                  className="surface-card flex items-center gap-3.5 p-4"
+                >
+                  <div className="rounded-xl bg-slate-100 p-2.5 text-[var(--brand-primary)] dark:bg-slate-800">
+                    <Icon className="h-5 w-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-lg font-bold text-[var(--text-primary)]">
+                      {formatNumber(total)}
+                    </p>
+                    <p className="truncate text-xs text-[var(--text-secondary)]">
+                      Stok {provider.toUpperCase()}
+                    </p>
+                  </div>
+                </div>
+              );
+            })}
+          </>
+        )}
 
         <div className="surface-card flex items-center gap-3.5 p-4">
           <div className="rounded-xl bg-indigo-100 p-2.5 text-indigo-600 dark:bg-indigo-900/40 dark:text-indigo-300">
@@ -156,7 +172,7 @@ export default function DashboardPage() {
               {isLoading ? '...' : formatNumber(kpi.totalAlokasi)}
             </p>
             <p className="truncate text-xs text-[var(--text-secondary)]">
-              Alokasi Canvasser
+              {isCanvasser ? 'Alokasi Saya' : 'Alokasi Canvasser'}
             </p>
           </div>
         </div>
@@ -170,13 +186,30 @@ export default function DashboardPage() {
               {isLoading ? '...' : formatNumber(kpi.totalSellIn)}
             </p>
             <p className="truncate text-xs text-[var(--text-secondary)]">
-              Sell In Canvasser
+              {isCanvasser ? 'Sell In Saya' : 'Sell In Canvasser'}
             </p>
           </div>
         </div>
+
+        {isCanvasser && (
+          <div className="surface-card flex items-center gap-3.5 p-4">
+            <div className="rounded-xl bg-blue-100 p-2.5 text-blue-600 dark:bg-blue-900/40 dark:text-blue-300">
+              <Warehouse className="h-5 w-5" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-lg font-bold text-[var(--text-primary)]">
+                {isLoading ? '...' : formatNumber(canvasserProducts.length)}
+              </p>
+              <p className="truncate text-xs text-[var(--text-secondary)]">
+                Jenis Produk
+              </p>
+            </div>
+          </div>
+        )}
       </section>
 
-      {/* Collapsible Rincian Stok Gudang */}
+      {/* Collapsible Rincian Stok Gudang (khusus Admin/SPV/Guest, disembunyikan untuk Canvasser) */}
+      {!isCanvasser && (
       <section className="surface-card mb-7 overflow-hidden">
         <div
           onClick={() => setGudangExpanded((prev) => !prev)}
@@ -319,12 +352,15 @@ export default function DashboardPage() {
           </>
         )}
       </section>
+      )}
 
       {/* Rincian Stok Canvasser */}
       <section className="surface-card overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-color)] px-5 py-4">
           <h3 className="text-base font-semibold text-[var(--text-primary)]">
-            Rincian Stok Canvasser ({filteredCanvasser.length})
+            {isCanvasser
+              ? `Rincian Stok Saya (${filteredCanvasser.length})`
+              : `Rincian Stok Canvasser (${filteredCanvasser.length})`}
           </h3>
 
           <div className="flex flex-wrap items-center gap-2">

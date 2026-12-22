@@ -14,6 +14,11 @@ import {
   requireAdminAccess,
   verifyPaymentReceiptOwnership,
 } from '@/lib/auth/server';
+import {
+  buildCanvasserScope,
+  isPaymentOwnedByCanvasser,
+  isPaymentUploadOwnedByCanvasser,
+} from '@/lib/auth/canvasser-scope';
 import { isGuestSession } from '@/lib/auth/guest';
 import { isNeonAuthConfigured } from '@/lib/db/config';
 import type { PaymentStatus } from '@/types/stock';
@@ -22,17 +27,15 @@ export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
   try {
-    if (isNeonAuthConfigured()) {
-      const [user, guest] = await Promise.all([
-        getServerSessionUser(),
-        isGuestSession(),
-      ]);
-      if (!user && !guest) {
-        return NextResponse.json(
-          { error: 'Unauthorized. Silakan login terlebih dahulu.' },
-          { status: 401 }
-        );
-      }
+    const [user, guest] = isNeonAuthConfigured()
+      ? await Promise.all([getServerSessionUser(), isGuestSession()])
+      : [null, false];
+
+    if (isNeonAuthConfigured() && !user && !guest) {
+      return NextResponse.json(
+        { error: 'Unauthorized. Silakan login terlebih dahulu.' },
+        { status: 401 }
+      );
     }
 
     const { searchParams } = new URL(request.url);
@@ -42,6 +45,35 @@ export async function GET(request: NextRequest) {
     const canvasser = searchParams.get('canvasser') || undefined;
     const status = searchParams.get('status') || undefined;
     const search = searchParams.get('search') || undefined;
+
+    // Canvasser hanya boleh melihat data payment & bukti upload miliknya sendiri
+    if (user?.role === 'canvasser') {
+      const scope = buildCanvasserScope(user);
+      if (!scope.hasIdentity) {
+        return NextResponse.json({
+          records: [],
+          pendingUploads: [],
+          storage: 'neon',
+        });
+      }
+
+      const result = await listPayments({
+        date,
+        month,
+        status,
+        search,
+      });
+
+      return NextResponse.json({
+        ...result,
+        records: result.records.filter((r) =>
+          isPaymentOwnedByCanvasser(scope, r)
+        ),
+        pendingUploads: result.pendingUploads.filter((u) =>
+          isPaymentUploadOwnedByCanvasser(scope, u)
+        ),
+      });
+    }
 
     const result = await listPayments({
       date,

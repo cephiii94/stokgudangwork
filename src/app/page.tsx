@@ -13,11 +13,14 @@ import {
 import { AppShell } from '@/components/app-shell';
 import { Modal } from '@/components/ui/modal';
 import { QrCodeModal } from '@/components/qr-code-modal';
+import { useAuthStatus } from '@/hooks/use-auth-status';
 import { useStockDataset } from '@/hooks/use-stock';
 import { cn, formatNumber, isDateToday } from '@/lib/utils';
 import type { CanvasserProductGroup, SerialNumberItem } from '@/types/stock';
 
 export default function HomePage() {
+  const { data: authStatus } = useAuthStatus();
+  const isCanvasser = authStatus?.user?.role === 'canvasser';
   const { data, isLoading, isError } = useStockDataset();
 
   const [jenisFilter, setJenisFilter] = useState<'kartu-perdana' | 'voucher'>(
@@ -167,8 +170,12 @@ export default function HomePage() {
 
   return (
     <AppShell
-      title="Ringkasan Stok"
-      subtitle="Pantau stok gudang utama dan distribusi canvasser secara real-time"
+      title={isCanvasser ? 'Ringkasan Stok Saya' : 'Ringkasan Stok'}
+      subtitle={
+        isCanvasser
+          ? 'Pantau stok alokasi dan sell in milik Anda secara real-time'
+          : 'Pantau stok gudang utama dan distribusi canvasser secara real-time'
+      }
     >
       {isError && (
         <div className="mb-6 rounded-2xl border border-rose-300 bg-rose-50 p-4 text-sm text-rose-700 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-200">
@@ -177,7 +184,8 @@ export default function HomePage() {
         </div>
       )}
 
-      {/* Section Stok Gudang */}
+      {/* Section Stok Gudang (disembunyikan untuk role Canvasser — hanya lihat data sendiri) */}
+      {!isCanvasser && (
       <section className="mb-8">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -297,6 +305,7 @@ export default function HomePage() {
           </div>
         )}
       </section>
+      )}
 
       {/* Section Stok Canvasser */}
       <section>
@@ -304,11 +313,13 @@ export default function HomePage() {
           <div className="flex items-center gap-2">
             <Users className="h-5 w-5 text-[var(--brand-primary)]" />
             <h3 className="text-base font-semibold text-[var(--text-primary)] sm:text-lg">
-              Stok Canvasser
+              {isCanvasser ? 'Stok Saya (Canvasser)' : 'Stok Canvasser'}
             </h3>
           </div>
           <span className="text-xs text-[var(--text-muted)]">
-            {canvasserSummaries.length} Canvasser aktif
+            {isCanvasser
+              ? authStatus?.user?.canvasserName || authStatus?.user?.name || 'Data Saya'
+              : `${canvasserSummaries.length} Canvasser aktif`}
           </span>
         </div>
 

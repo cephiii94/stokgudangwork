@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getPaymentById } from '@/lib/data/payment-service';
+import {
+  getPaymentById,
+  getPaymentUploadById,
+} from '@/lib/data/payment-service';
 import {
   buildSafeDownloadFilename,
   getReceiptPresignedUrl,
@@ -125,7 +128,12 @@ export async function GET(
     }
 
     const payment = await getPaymentById(cleanId);
-    if (!payment || !payment.resiKey) {
+    const upload = !payment?.resiKey
+      ? await getPaymentUploadById(cleanId)
+      : null;
+    const target = payment?.resiKey ? payment : upload?.resiKey ? upload : null;
+
+    if (!target || !target.resiKey) {
       if (streamMode) {
         return NextResponse.json(
           { error: 'File resi tidak ditemukan untuk pembayaran ini.' },
@@ -140,7 +148,7 @@ export async function GET(
     }
 
     // 2. Validasi kepemilikan: Admin (semua), Supervisor (SPV sendiri), Canvasser (transaksi sendiri)
-    const ownership = verifyPaymentReceiptOwnership(sessionCheck.user, payment);
+    const ownership = verifyPaymentReceiptOwnership(sessionCheck.user, target);
     if (!ownership.allowed) {
       if (streamMode) {
         return NextResponse.json(
@@ -161,15 +169,15 @@ export async function GET(
     }
 
     const safeFilename = buildSafeDownloadFilename(
-      payment.resiFilename || payment.kode,
+      target.resiFilename || target.kode,
       'bukti-payment'
     );
 
     // Mode stream binary same-origin untuk pembentuk arsip ZIP client-side (bebas CORS & aman di Vercel)
     if (streamMode) {
       const streamed = await streamReceiptFromStorage(
-        payment.resiKey,
-        payment.resiStorage
+        target.resiKey,
+        target.resiStorage
       );
       if (!streamed) {
         return NextResponse.json(
@@ -179,7 +187,7 @@ export async function GET(
       }
 
       const headers: Record<string, string> = {
-        'Content-Type': payment.resiMimeType || streamed.mimeType,
+        'Content-Type': target.resiMimeType || streamed.mimeType,
         'Content-Disposition': `inline; filename="${safeFilename}"`,
         'Cache-Control': 'private, no-store',
         'X-Receipt-Filename': encodeURIComponent(safeFilename),
@@ -197,8 +205,8 @@ export async function GET(
     // Mode buka / unduh langsung dari tautan permanen Excel:
     // Untuk S3, redirect ke Presigned URL terbaru (hemat bandwidth Vercel & tidak pernah expired)
     const presignedUrl = await getReceiptPresignedUrl(
-      payment.resiKey,
-      payment.resiStorage,
+      target.resiKey,
+      target.resiStorage,
       600,
       downloadMode
         ? { disposition: 'attachment', downloadFilename: safeFilename }
@@ -216,8 +224,8 @@ export async function GET(
 
     // Fallback stream langsung untuk penyimpanan lokal
     const streamed = await streamReceiptFromStorage(
-      payment.resiKey,
-      payment.resiStorage
+      target.resiKey,
+      target.resiStorage
     );
     if (!streamed) {
       return buildHtmlMessage(
@@ -229,7 +237,7 @@ export async function GET(
 
     const disposition = downloadMode ? 'attachment' : 'inline';
     const headers: Record<string, string> = {
-      'Content-Type': payment.resiMimeType || streamed.mimeType,
+      'Content-Type': target.resiMimeType || streamed.mimeType,
       'Content-Disposition': `${disposition}; filename="${safeFilename}"`,
       'Cache-Control': 'private, max-age=300',
     };

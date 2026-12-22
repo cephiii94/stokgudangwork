@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import {
   getPaymentById,
   getPaymentsByResiKey,
+  getPaymentUploadById,
+  getPaymentUploadsByResiKey,
 } from '@/lib/data/payment-service';
 import {
   getReceiptPresignedUrl,
@@ -38,10 +40,17 @@ export async function GET(request: NextRequest) {
         sessionCheck.user.role !== 'admin' &&
         sessionCheck.user.role !== 'guest'
       ) {
-        const linkedPayments = await getPaymentsByResiKey(keyParam);
-        const hasOwnedRecord = linkedPayments.some(
-          (p) => verifyPaymentReceiptOwnership(sessionCheck.user, p).allowed
-        );
+        const [linkedPayments, linkedUploads] = await Promise.all([
+          getPaymentsByResiKey(keyParam),
+          getPaymentUploadsByResiKey(keyParam),
+        ]);
+        const hasOwnedRecord =
+          linkedPayments.some(
+            (p) => verifyPaymentReceiptOwnership(sessionCheck.user, p).allowed
+          ) ||
+          linkedUploads.some(
+            (u) => verifyPaymentReceiptOwnership(sessionCheck.user, u).allowed
+          );
         if (!hasOwnedRecord) {
           return NextResponse.json(
             {
@@ -78,7 +87,12 @@ export async function GET(request: NextRequest) {
     }
 
     const payment = await getPaymentById(idParam);
-    if (!payment || !payment.resiKey) {
+    const upload = !payment?.resiKey
+      ? await getPaymentUploadById(idParam)
+      : null;
+    const target = payment?.resiKey ? payment : upload?.resiKey ? upload : null;
+
+    if (!target || !target.resiKey) {
       return NextResponse.json(
         { error: 'File resi tidak ditemukan untuk pembayaran ini.' },
         { status: 404 }
@@ -86,7 +100,7 @@ export async function GET(request: NextRequest) {
     }
 
     // 2. Validasi kepemilikan: Admin (semua), Supervisor (SPV sendiri), Canvasser (transaksi sendiri)
-    const ownership = verifyPaymentReceiptOwnership(sessionCheck.user, payment);
+    const ownership = verifyPaymentReceiptOwnership(sessionCheck.user, target);
     if (!ownership.allowed) {
       return NextResponse.json(
         {
@@ -99,8 +113,8 @@ export async function GET(request: NextRequest) {
     }
 
     const url = await getReceiptPresignedUrl(
-      payment.resiKey,
-      payment.resiStorage,
+      target.resiKey,
+      target.resiStorage,
       600
     );
 
@@ -114,10 +128,10 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(
       {
         url,
-        filename: payment.resiFilename || 'resi',
-        mimeType: payment.resiMimeType || 'application/octet-stream',
-        size: payment.resiSize ?? 0,
-        storage: payment.resiStorage ?? 's3',
+        filename: target.resiFilename || 'resi',
+        mimeType: target.resiMimeType || 'application/octet-stream',
+        size: target.resiSize ?? 0,
+        storage: target.resiStorage ?? 's3',
         expiresInSeconds: 600,
       },
       {
