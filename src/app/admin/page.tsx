@@ -577,19 +577,33 @@ export default function AdminDataPage() {
   ): ActionMenuItem[] => {
     const items: ActionMenuItem[] = [];
     if (group.primaryResiRecord?.resiKey) {
-      const resiId = group.primaryResiRecord.id;
-      items.push({
-        id: 'view-resi',
-        label: 'Lihat Bukti Resi',
-        icon: <Eye className="h-3.5 w-3.5" />,
-        variant: 'success',
-        onClick: () => {
-          window.open(
-            `/api/payments/resi/${encodeURIComponent(resiId)}`,
-            '_blank',
-            'noopener,noreferrer'
-          );
-        },
+      const receiptList =
+        group.primaryResiRecord.receipts &&
+        group.primaryResiRecord.receipts.length > 0
+          ? group.primaryResiRecord.receipts
+          : [
+              {
+                id: group.primaryResiRecord.id,
+                resiFilename: group.primaryResiRecord.resiFilename || 'resi',
+              },
+            ];
+      receiptList.forEach((rc, idx) => {
+        items.push({
+          id: `view-resi-${rc.id}`,
+          label:
+            receiptList.length > 1
+              ? `Lihat Bukti #${idx + 1}`
+              : 'Lihat Bukti Resi',
+          icon: <Eye className="h-3.5 w-3.5" />,
+          variant: 'success',
+          onClick: () => {
+            window.open(
+              `/api/payments/resi/${encodeURIComponent(rc.id)}`,
+              '_blank',
+              'noopener,noreferrer'
+            );
+          },
+        });
       });
     }
 
@@ -871,29 +885,70 @@ export default function AdminDataPage() {
     });
 
     // Sertakan bukti upload mandiri (Menunggu Excel) saat tidak memfilter file Excel tertentu
+    // Dikelompokkan per (Tanggal + Canvasser) agar multi-bukti muncul dalam 1 grup
     if (selectedFileId === 'All') {
+      const preGroupMap = new Map<string, PaymentUploadRecord[]>();
       for (const u of pendingUploads) {
         if (paymentSpvFilter !== 'All' && u.spv !== paymentSpvFilter) {
           continue;
         }
+        const canvPart = (u.canvasserId || u.canvasserName).trim().toLowerCase();
+        const key = `${u.targetDate}::${canvPart}`;
+        const list = preGroupMap.get(key);
+        if (list) list.push(u);
+        else preGroupMap.set(key, [u]);
+      }
+
+      for (const [preKey, list] of preGroupMap.entries()) {
+        const sortedList = [...list].sort((a, b) =>
+          `${a.createdAt ?? ''}-${a.id}`.localeCompare(
+            `${b.createdAt ?? ''}-${b.id}`
+          )
+        );
+        const first = sortedList[0];
         if (q) {
           const hit =
-            u.spv.toLowerCase().includes(q) ||
-            u.canvasserName.toLowerCase().includes(q) ||
-            u.canvasserId.toLowerCase().includes(q) ||
-            u.senderName.toLowerCase().includes(q) ||
-            u.kode.toLowerCase().includes(q) ||
-            u.targetDate.includes(q) ||
+            first.spv.toLowerCase().includes(q) ||
+            first.canvasserName.toLowerCase().includes(q) ||
+            first.canvasserId.toLowerCase().includes(q) ||
+            first.targetDate.includes(q) ||
+            sortedList.some(
+              (u) =>
+                u.senderName.toLowerCase().includes(q) ||
+                u.kode.toLowerCase().includes(q)
+            ) ||
             'menunggu excel'.includes(q);
           if (!hit) continue;
         }
-        const synthetic = uploadToAdminSyntheticRecord(u);
+        const receipts = sortedList.map((u) => ({
+          id: u.id,
+          kode: u.kode,
+          senderName: u.senderName,
+          transferDate: u.transferDate || null,
+          catatan: u.catatan,
+          resiKey: u.resiKey,
+          resiFilename: u.resiFilename,
+          resiMimeType: u.resiMimeType,
+          resiSize: u.resiSize,
+          resiStorage: u.resiStorage,
+          createdByName: u.createdByName,
+          createdAt: u.createdAt,
+          updatedAt: u.updatedAt,
+        }));
+        const uniqueSenders = Array.from(
+          new Set(sortedList.map((u) => u.senderName.trim()).filter(Boolean))
+        ).join(', ');
+        const synthetic: PaymentRecord = {
+          ...uploadToAdminSyntheticRecord(first),
+          senderName: uniqueSenders || first.senderName,
+          receipts,
+        };
         groups.push({
-          groupKey: `preupload::${u.id}`,
-          date: u.targetDate,
-          spv: u.spv || '',
-          canvasserId: u.canvasserId || '',
-          canvasserName: u.canvasserName,
+          groupKey: `preupload::${preKey}`,
+          date: first.targetDate,
+          spv: sortedList.find((u) => u.spv)?.spv || '',
+          canvasserId: sortedList.find((u) => u.canvasserId)?.canvasserId || '',
+          canvasserName: first.canvasserName,
           sourceFileId: null,
           sourceFileName: '',
           records: [synthetic],
@@ -902,10 +957,10 @@ export default function AdminDataPage() {
           status: 'menunggu_excel',
           isPartialUpload: false,
           isPreUpload: true,
-          preUpload: u,
+          preUpload: first,
           primaryResiRecord: synthetic,
-          senderName: u.senderName,
-          transferDate: u.transferDate,
+          senderName: uniqueSenders || first.senderName,
+          transferDate: first.transferDate,
           firstRowNo: null,
         });
       }

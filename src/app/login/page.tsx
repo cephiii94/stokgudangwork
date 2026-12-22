@@ -12,9 +12,11 @@ import {
   AtSign,
   Eye,
   ReceiptText,
+  Palette,
 } from 'lucide-react';
 import { authClient } from '@/lib/auth/client';
 import { useToast } from '@/components/providers';
+import { BackgroundStudioModal } from '@/components/background-studio-modal';
 
 interface AuthStatusResponse {
   authConfigured: boolean;
@@ -71,6 +73,7 @@ export default function LoginPage() {
   const [statusLoading, setStatusLoading] = useState(true);
   const [authConfigured, setAuthConfigured] = useState(false);
   const [allowInitialSignup, setAllowInitialSignup] = useState(false);
+  const [bgStudioOpen, setBgStudioOpen] = useState(false);
   const isResiNextTarget = useSyncExternalStore(
     subscribeNoop,
     getClientResiNextTarget,
@@ -228,8 +231,19 @@ export default function LoginPage() {
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[var(--bg-page)] p-4">
-      <div className="surface-card w-full max-w-md p-6 sm:p-7">
+    <div className="relative flex min-h-screen flex-col items-center justify-center p-4 pt-16 sm:pt-4">
+      <button
+        type="button"
+        onClick={() => setBgStudioOpen(true)}
+        className="glass-pill fixed right-4 top-4 z-20 inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold text-[var(--brand-primary)]"
+        title="Ganti latar belakang"
+      >
+        <Palette className="h-3.5 w-3.5" />
+        <span>Ganti Background</span>
+      </button>
+
+      <div className="glass-shell-frame w-full max-w-md rounded-[28px] p-2.5 sm:p-3">
+      <div className="surface-card w-full p-6 sm:p-7">
         <div className="mb-6 flex flex-col items-center text-center">
           <img
             src="/icon.png"
@@ -430,6 +444,12 @@ export default function LoginPage() {
           </p>
         </div>
       </div>
+      </div>
+
+      <BackgroundStudioModal
+        open={bgStudioOpen}
+        onClose={() => setBgStudioOpen(false)}
+      />
     </div>
   );
 }

@@ -17,19 +17,22 @@ import {
   CheckCircle2,
   Hourglass,
   Search,
-  Boxes,
-  HandCoins,
   Calendar,
+  Sparkles,
 } from 'lucide-react';
 import { AppShell } from '@/components/app-shell';
 import { Modal } from '@/components/ui/modal';
 import { QrCodeModal } from '@/components/qr-code-modal';
+import { BackgroundStudioModal } from '@/components/background-studio-modal';
 import {
   AnnouncementBanner,
+  BackgroundControlCard,
   CanvasserHomeWorkspace,
+  GlassToggleSwitch,
   PaymentSummaryWidget,
   RecentActivityWidget,
 } from '@/components/home/home-widgets';
+import { useBackground } from '@/components/providers';
 import { useAdminSyncLogs, useAuthStatus } from '@/hooks/use-auth-status';
 import { usePayments } from '@/hooks/use-payments';
 import { useStockDataset, useStockOpnames } from '@/hooks/use-stock';
@@ -49,12 +52,12 @@ function computeTimeContext() {
   const hour = now.getHours();
   const greeting =
     hour < 11
-      ? 'Selamat pagi'
+      ? 'Selamat Pagi'
       : hour < 15
-      ? 'Selamat siang'
+      ? 'Selamat Siang'
       : hour < 19
-      ? 'Selamat sore'
-      : 'Selamat malam';
+      ? 'Selamat Sore'
+      : 'Selamat Malam';
 
   const year = now.getFullYear();
   const month = String(now.getMonth() + 1).padStart(2, '0');
@@ -74,6 +77,7 @@ function computeTimeContext() {
 
 export default function HomePage() {
   const [timeCtx] = useState(computeTimeContext);
+  const { settings: bgSettings, toggleGlassMode } = useBackground();
   const { data: authStatus } = useAuthStatus();
   const isGuest = Boolean(
     (authStatus?.isGuest && !authStatus?.user) ||
@@ -108,8 +112,10 @@ export default function HomePage() {
     'kartu-perdana'
   );
   const [tipeFilter, setTipeFilter] = useState<'kosongan' | 'paket'>('kosongan');
+  const [heroView, setHeroView] = useState<'gudang' | 'ringkas'>('gudang');
   const [canvasserSearch, setCanvasserSearch] = useState('');
   const [canvasserSort, setCanvasserSort] = useState<CanvasserSortMode>('name');
+  const [bgStudioOpen, setBgStudioOpen] = useState(false);
 
   const [selectedProviderModal, setSelectedProviderModal] = useState<
     string | null
@@ -299,9 +305,13 @@ export default function HomePage() {
       (sum, r) => sum + Number(r.nominal || 0),
       0
     );
-    const menungguExcelCount = pendingUploads.filter(
-      (u) => u.matchStatus === 'menunggu_excel'
-    ).length;
+    const menungguExcelKeys = new Set<string>();
+    for (const u of pendingUploads) {
+      if (u.matchStatus !== 'menunggu_excel') continue;
+      const canvPart = (u.canvasserId || u.canvasserName).trim().toLowerCase();
+      menungguExcelKeys.add(`${u.targetDate}::${canvPart}`);
+    }
+    const menungguExcelCount = menungguExcelKeys.size;
     const soPerluCekCount = opnameRecords.filter(
       (r) => r.status === 'perlu_cek'
     ).length;
@@ -316,6 +326,8 @@ export default function HomePage() {
       totalSellIn += c.sellIn;
     }
 
+    const totalGudangStock = gudangSummary.reduce((sum, p) => sum + p.stok, 0);
+
     return {
       belumUploadCount: belumUpload.length,
       belumUploadNominal,
@@ -325,8 +337,15 @@ export default function HomePage() {
       totalCanvassers: canvasserSummaries.length,
       totalAlokasi,
       totalSellIn,
+      totalGudangStock,
     };
-  }, [paymentRecords, pendingUploads, opnameRecords, canvasserSummaries]);
+  }, [
+    paymentRecords,
+    pendingUploads,
+    opnameRecords,
+    canvasserSummaries,
+    gudangSummary,
+  ]);
 
   const gudangUpdatedAt = data?.updateTimestamps.gudang;
   const gudangIsToday = isDateToday(gudangUpdatedAt);
@@ -334,7 +353,7 @@ export default function HomePage() {
   const displayName =
     authStatus?.user?.name ||
     authStatus?.user?.canvasserName ||
-    (isAdmin ? 'Admin PPU' : 'Tim PPU');
+    (isCanvasser ? 'Canvasser' : isAdmin ? 'Admin' : 'Tim PPU');
   const ownCanvasserName =
     authStatus?.user?.canvasserName ||
     canvasserSummaries[0]?.name ||
@@ -356,310 +375,24 @@ export default function HomePage() {
 
   return (
     <AppShell
-      title={isCanvasser ? 'Beranda Canvasser' : 'Beranda Operasional'}
+      title={`Hallo, ${timeCtx.greeting} ${displayName}!`}
       subtitle={
         isCanvasser
           ? 'Ringkasan harian stok, upload resi payment, dan stock opname Anda'
-          : 'Pusat ringkasan harian stok gudang, canvasser, payment, dan stock opname'
+          : 'Pusat kontrol mengambang stok gudang, canvasser, payment, dan stock opname'
       }
+      compactHeader
     >
       {isError && (
-        <div className="mb-6 rounded-2xl border border-rose-300 bg-rose-50 p-4 text-sm text-rose-700 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-200">
+        <div className="glass-panel mb-3.5 border-rose-300/70 p-3.5 text-xs text-rose-700 dark:border-rose-800 dark:text-rose-200">
           Gagal memuat data stok dari server. Pastikan koneksi internet aktif
           atau periksa pengaturan database.
         </div>
       )}
 
-      {/* 1. Banner Pengumuman Terbaru */}
+      {/* Banner Pengumuman Terbaru */}
       <AnnouncementBanner announcements={data?.announcements ?? []} />
 
-      {/* 2. Sapaan + Aksi Cepat (Quick Actions) */}
-      <section className="surface-card mb-6 flex flex-col justify-between gap-4 p-5 lg:flex-row lg:items-center">
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <h3
-              suppressHydrationWarning
-              className="text-base font-bold text-[var(--text-primary)] sm:text-lg"
-            >
-              {timeCtx.greeting}, {displayName}
-            </h3>
-            <span className="rounded-full bg-[var(--brand-primary)]/12 px-2.5 py-0.5 text-[11px] font-semibold text-[var(--brand-primary)]">
-              {roleLabel}
-            </span>
-          </div>
-          <p
-            suppressHydrationWarning
-            className="mt-1 flex items-center gap-1.5 text-xs text-[var(--text-secondary)]"
-          >
-            <Calendar className="h-3.5 w-3.5 text-[var(--brand-primary)]" />
-            <span>{timeCtx.todayLabel}</span>
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {isCanvasser ? (
-            <>
-              <Link
-                href="/payment"
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-[var(--brand-primary-dark)]"
-              >
-                <UploadCloud className="h-3.5 w-3.5" />
-                <span>Upload Bukti Resi</span>
-              </Link>
-              <Link
-                href={
-                  ownCanvasserName
-                    ? `/canvasser/${encodeURIComponent(ownCanvasserName)}`
-                    : '/dashboard'
-                }
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)]"
-              >
-                <QrCode className="h-3.5 w-3.5" />
-                <span>Stok & SN Saya</span>
-              </Link>
-              <Link
-                href="/stock-opname"
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)]"
-              >
-                <ClipboardList className="h-3.5 w-3.5" />
-                <span>Rekap SO</span>
-              </Link>
-            </>
-          ) : (
-            <>
-              {isAdmin && (
-                <Link
-                  href="/admin"
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-[var(--brand-primary-dark)]"
-                >
-                  <UploadCloud className="h-3.5 w-3.5" />
-                  <span>Sync Excel</span>
-                </Link>
-              )}
-              <Link
-                href="/payment"
-                className={cn(
-                  'inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition',
-                  isAdmin
-                    ? 'border border-[var(--border-color)] bg-[var(--bg-page)] text-[var(--text-primary)] hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)]'
-                    : 'bg-[var(--brand-primary)] text-white shadow-xs hover:bg-[var(--brand-primary-dark)]'
-                )}
-              >
-                <ReceiptText className="h-3.5 w-3.5" />
-                <span>Payment & Resi</span>
-              </Link>
-              <Link
-                href="/stock-opname"
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)]"
-              >
-                <ClipboardList className="h-3.5 w-3.5" />
-                <span>Rekap SO</span>
-              </Link>
-              <Link
-                href="/dashboard"
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)]"
-              >
-                <PieChart className="h-3.5 w-3.5" />
-                <span>Analisa Stok</span>
-              </Link>
-            </>
-          )}
-        </div>
-      </section>
-
-      {/* 3. Kartu "Perlu Perhatian" / Status Ringkas */}
-      <section className="mb-7 grid grid-cols-2 gap-3.5 lg:grid-cols-4">
-        {/* Card 1: Payment Belum Upload */}
-        <Link
-          href="/payment"
-          className="surface-card group flex flex-col justify-between p-4 transition hover:-translate-y-0.5 hover:border-[var(--brand-primary)]"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-[var(--text-secondary)]">
-              {isCanvasser ? 'Resi Belum Upload' : 'Payment Pending'}
-            </span>
-            <div
-              className={cn(
-                'rounded-lg p-1.5',
-                alerts.belumUploadCount > 0
-                  ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'
-                  : 'bg-emerald-100 text-emerald-600 dark:bg-emerald-900/40 dark:text-emerald-300'
-              )}
-            >
-              {alerts.belumUploadCount > 0 ? (
-                <ReceiptText className="h-4 w-4" />
-              ) : (
-                <CheckCircle2 className="h-4 w-4" />
-              )}
-            </div>
-          </div>
-          <p className="mt-2.5 text-2xl font-bold text-[var(--text-primary)]">
-            {isPaymentsLoading ? '...' : formatNumber(alerts.belumUploadCount)}
-          </p>
-          <p className="mt-1 truncate text-[11px] text-[var(--text-muted)]">
-            {isPaymentsLoading
-              ? 'Memuat...'
-              : alerts.belumUploadCount > 0
-              ? formatRupiah(alerts.belumUploadNominal)
-              : 'Semua resi sudah diupload'}
-          </p>
-        </Link>
-
-        {/* Card 2: Resi Menunggu Excel */}
-        <Link
-          href="/payment"
-          className="surface-card group flex flex-col justify-between p-4 transition hover:-translate-y-0.5 hover:border-[var(--brand-primary)]"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-[var(--text-secondary)]">
-              Tunggu Excel
-            </span>
-            <div className="rounded-lg bg-indigo-100 p-1.5 text-indigo-600 dark:bg-indigo-900/40 dark:text-indigo-300">
-              <Hourglass className="h-4 w-4" />
-            </div>
-          </div>
-          <p className="mt-2.5 text-2xl font-bold text-[var(--text-primary)]">
-            {isPaymentsLoading
-              ? '...'
-              : formatNumber(alerts.menungguExcelCount)}
-          </p>
-          <p className="mt-1 truncate text-[11px] text-[var(--text-muted)]">
-            {alerts.menungguExcelCount > 0
-              ? 'Resi menunggu pencocokan'
-              : 'Tidak ada antrean resi'}
-          </p>
-        </Link>
-
-        {isCanvasser ? (
-          <>
-            {/* Card 3 Canvasser: Alokasi Saya */}
-            <Link
-              href={
-                ownCanvasserName
-                  ? `/canvasser/${encodeURIComponent(ownCanvasserName)}`
-                  : '/dashboard'
-              }
-              className="surface-card group flex flex-col justify-between p-4 transition hover:-translate-y-0.5 hover:border-[var(--brand-primary)]"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[var(--text-secondary)]">
-                  Alokasi Saya
-                </span>
-                <div className="rounded-lg bg-blue-100 p-1.5 text-[var(--brand-primary)] dark:bg-blue-900/40">
-                  <Boxes className="h-4 w-4" />
-                </div>
-              </div>
-              <p className="mt-2.5 text-2xl font-bold text-[var(--brand-primary)]">
-                {isLoading ? '...' : formatNumber(alerts.totalAlokasi)}
-              </p>
-              <p className="mt-1 truncate text-[11px] text-[var(--text-muted)]">
-                {formatNumber(canvasserProducts.length)} jenis produk
-              </p>
-            </Link>
-
-            {/* Card 4 Canvasser: Sell In Saya */}
-            <Link
-              href="/stock-opname"
-              className="surface-card group flex flex-col justify-between p-4 transition hover:-translate-y-0.5 hover:border-[var(--brand-primary)]"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[var(--text-secondary)]">
-                  Sell In Saya
-                </span>
-                <div className="rounded-lg bg-emerald-100 p-1.5 text-emerald-600 dark:bg-emerald-900/40 dark:text-emerald-300">
-                  <HandCoins className="h-4 w-4" />
-                </div>
-              </div>
-              <p className="mt-2.5 text-2xl font-bold text-emerald-600 dark:text-emerald-400">
-                {isLoading ? '...' : formatNumber(alerts.totalSellIn)}
-              </p>
-              <p className="mt-1 truncate text-[11px] text-[var(--text-muted)]">
-                {alerts.soPerluCekCount > 0
-                  ? `${alerts.soPerluCekCount} SO perlu cek`
-                  : `${formatNumber(opnameRecords.length)} catatan SO`}
-              </p>
-            </Link>
-          </>
-        ) : (
-          <>
-            {/* Card 3 Admin/SPV: SO Perlu Cek */}
-            <Link
-              href="/stock-opname"
-              className="surface-card group flex flex-col justify-between p-4 transition hover:-translate-y-0.5 hover:border-[var(--brand-primary)]"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[var(--text-secondary)]">
-                  SO Perlu Cek
-                </span>
-                <div
-                  className={cn(
-                    'rounded-lg p-1.5',
-                    alerts.soPerluCekCount > 0
-                      ? 'bg-rose-100 text-rose-600 dark:bg-rose-900/40 dark:text-rose-300'
-                      : 'bg-emerald-100 text-emerald-600 dark:bg-emerald-900/40 dark:text-emerald-300'
-                  )}
-                >
-                  {alerts.soPerluCekCount > 0 ? (
-                    <AlertTriangle className="h-4 w-4" />
-                  ) : (
-                    <CheckCircle2 className="h-4 w-4" />
-                  )}
-                </div>
-              </div>
-              <p className="mt-2.5 text-2xl font-bold text-[var(--text-primary)]">
-                {isOpnamesLoading ? '...' : formatNumber(alerts.soPerluCekCount)}
-              </p>
-              <p className="mt-1 truncate text-[11px] text-[var(--text-muted)]">
-                {alerts.soPerluCekCount > 0
-                  ? 'Ada selisih fisik vs sistem'
-                  : `Dari ${formatNumber(opnameRecords.length)} rekap SO`}
-              </p>
-            </Link>
-
-            {/* Card 4 Admin/SPV: Update Hari Ini */}
-            <a
-              href="#stok-canvasser"
-              className="surface-card group flex flex-col justify-between p-4 transition hover:-translate-y-0.5 hover:border-[var(--brand-primary)]"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[var(--text-secondary)]">
-                  Update Hari Ini
-                </span>
-                <div
-                  className={cn(
-                    'rounded-lg p-1.5',
-                    gudangIsToday
-                      ? 'bg-emerald-100 text-emerald-600 dark:bg-emerald-900/40 dark:text-emerald-300'
-                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
-                  )}
-                >
-                  <Clock className="h-4 w-4" />
-                </div>
-              </div>
-              <p className="mt-2.5 text-2xl font-bold text-[var(--text-primary)]">
-                {isLoading
-                  ? '...'
-                  : `${alerts.updatedTodayCount}/${alerts.totalCanvassers}`}
-              </p>
-              <p className="mt-1 truncate text-[11px] text-[var(--text-muted)]">
-                Gudang:{' '}
-                <span
-                  className={cn(
-                    'font-semibold',
-                    gudangIsToday
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-amber-600 dark:text-amber-400'
-                  )}
-                >
-                  {gudangIsToday ? 'Sudah update' : 'Belum hari ini'}
-                </span>
-              </p>
-            </a>
-          </>
-        )}
-      </section>
-
-      {/* 4. Konten Utama sesuai Role */}
       {isCanvasser ? (
         <CanvasserHomeWorkspace
           canvasserName={ownCanvasserName}
@@ -669,24 +402,413 @@ export default function HomePage() {
           updateTime={ownUpdateTime}
           isStockLoading={isLoading}
           isPaymentsLoading={isPaymentsLoading}
+          todayLabel={timeCtx.todayLabel}
           onOpenQr={({ productName, jenis, items }) =>
             setQrState({ open: true, productName, jenis, items })
           }
+          onOpenBgStudio={() => setBgStudioOpen(true)}
         />
       ) : (
-        <>
-          {/* Ringkasan Payment & Aktivitas Terbaru */}
-          <section className="mb-8 grid gap-6 lg:grid-cols-12">
-            <div className="lg:col-span-7">
-              <PaymentSummaryWidget
-                records={paymentRecords}
-                pendingUploads={pendingUploads}
-                isLoading={isPaymentsLoading}
-                currentMonthPrefix={timeCtx.currentMonthPrefix}
-                currentMonthLabel={timeCtx.currentMonthLabel}
-              />
+        <div className="space-y-4">
+          {/* ==============================================================
+           * BENTO ROW 1: Top-Left Large Hero (8 cols) + Top-Right List (4 cols)
+           * ============================================================== */}
+          <section className="grid gap-3.5 lg:grid-cols-12">
+            {/* PANEL 1: Top-Left Hero — Stok Gudang & Quick Operational Hub */}
+            <div className="glass-panel flex flex-col justify-between p-4 sm:p-5 lg:col-span-8">
+              <div>
+                {/* Hero Top Row: Left Greeting Pill + Right 4 Quick Action Pills */}
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-[#5da3f5]/20 to-[#93c5fd]/25 px-3 py-1 text-xs font-bold text-[var(--text-primary)] ring-1 ring-white/60 dark:ring-blue-300/20">
+                      <Sparkles className="h-3.5 w-3.5 text-[var(--brand-primary)]" />
+                      {roleLabel}
+                    </span>
+                    <span
+                      suppressHydrationWarning
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-secondary)]"
+                    >
+                      <Calendar className="h-3 w-3 text-[var(--brand-primary)]" />
+                      {timeCtx.todayLabel}
+                    </span>
+                  </div>
+
+                  {/* 4 Rounded Action Pills (exact match to wireframe top-right 4 pills) */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {isAdmin && (
+                      <Link
+                        href="/admin"
+                        className="inline-flex items-center gap-1 rounded-full bg-gradient-to-r from-[#5da3f5] to-[#4a90e2] px-3 py-1.5 text-[11px] font-semibold text-white shadow-sm shadow-blue-400/25 transition hover:brightness-105"
+                      >
+                        <UploadCloud className="h-3 w-3" />
+                        <span>Sync</span>
+                      </Link>
+                    )}
+                    <Link
+                      href="/payment"
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-[11px] font-semibold transition',
+                        isAdmin
+                          ? 'glass-pill text-[var(--text-primary)]'
+                          : 'bg-gradient-to-r from-[#5da3f5] to-[#4a90e2] text-white shadow-sm'
+                      )}
+                    >
+                      <ReceiptText
+                        className={cn(
+                          'h-3 w-3',
+                          isAdmin ? 'text-[var(--brand-primary)]' : 'text-white'
+                        )}
+                      />
+                      <span>Payment</span>
+                    </Link>
+                    <Link
+                      href="/stock-opname"
+                      className="glass-pill inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)]"
+                    >
+                      <ClipboardList className="h-3 w-3 text-[var(--brand-primary)]" />
+                      <span>Rekap SO</span>
+                    </Link>
+                    <Link
+                      href="/dashboard"
+                      className="glass-pill inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)]"
+                    >
+                      <PieChart className="h-3 w-3 text-[var(--brand-primary)]" />
+                      <span>Analisa</span>
+                    </Link>
+                  </div>
+                </div>
+
+                {/* Hero Main Content Area */}
+                {heroView === 'gudang' ? (
+                  <div>
+                    {/* Filter Pills Row */}
+                    <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Package className="h-4 w-4 text-[var(--brand-primary)]" />
+                        <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                          Stok Gudang Live
+                        </h3>
+                        <span className="rounded-full bg-blue-500/12 px-2 py-0.5 text-[10px] font-bold text-[var(--brand-primary)]">
+                          {isLoading
+                            ? '...'
+                            : `${formatNumber(alerts.totalGudangStock)} total`}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="glass-subcard inline-flex rounded-full p-0.5">
+                          {(
+                            [
+                              ['kartu-perdana', 'Kartu Perdana'],
+                              ['voucher', 'Voucher'],
+                            ] as const
+                          ).map(([val, label]) => (
+                            <button
+                              key={val}
+                              type="button"
+                              onClick={() => setJenisFilter(val)}
+                              className={cn(
+                                'rounded-full px-2.5 py-1 text-[10px] font-bold transition',
+                                jenisFilter === val
+                                  ? 'bg-[var(--brand-primary)] text-white shadow-xs'
+                                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                              )}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="glass-subcard inline-flex rounded-full p-0.5">
+                          {(
+                            [
+                              ['kosongan', 'Kosongan'],
+                              ['paket', 'Paket'],
+                            ] as const
+                          ).map(([val, label]) => (
+                            <button
+                              key={val}
+                              type="button"
+                              onClick={() => setTipeFilter(val)}
+                              className={cn(
+                                'rounded-full px-2.5 py-1 text-[10px] font-bold transition',
+                                tipeFilter === val
+                                  ? 'bg-[var(--brand-primary)] text-white shadow-xs'
+                                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                              )}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Provider Stock Floating Tiles */}
+                    {isLoading ? (
+                      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+                        {[1, 2, 3, 4].map((n) => (
+                          <div
+                            key={n}
+                            className="glass-subcard h-24 animate-pulse rounded-2xl"
+                          />
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 xl:grid-cols-5">
+                        {gudangCards.map((card) => (
+                          <div
+                            key={card.key}
+                            onClick={() => {
+                              if (card.clickable && card.providerKey) {
+                                setSelectedProviderModal(card.providerKey);
+                              }
+                            }}
+                            className={cn(
+                              'glass-subcard flex flex-col justify-between rounded-2xl p-3.5 transition',
+                              card.clickable &&
+                                'cursor-pointer hover:-translate-y-0.5 hover:border-[var(--brand-primary)]'
+                            )}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="truncate text-[10px] font-bold uppercase tracking-wider text-[var(--text-secondary)]">
+                                {card.label}
+                              </span>
+                              {card.clickable && (
+                                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--brand-primary)]" />
+                              )}
+                            </div>
+                            <p className="mt-2 text-xl font-bold tracking-tight text-[var(--text-primary)] sm:text-2xl">
+                              {formatNumber(card.amount)}
+                            </p>
+                            <span className="mt-0.5 text-[10px] font-medium text-[var(--text-muted)]">
+                              {card.clickable ? 'Klik rincian paket' : 'Unit tersedia'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Compact Operational Alert Strip inside Hero */}
+                    <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      <Link
+                        href="/payment"
+                        className="glass-subcard flex items-center justify-between gap-2 rounded-2xl px-3 py-2.5 transition hover:border-[var(--brand-primary)]"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate text-[10px] font-semibold text-[var(--text-secondary)]">
+                            Pending Resi
+                          </p>
+                          <p className="text-base font-bold text-[var(--text-primary)]">
+                            {isPaymentsLoading
+                              ? '...'
+                              : formatNumber(alerts.belumUploadCount)}
+                          </p>
+                        </div>
+                        <span
+                          className={cn(
+                            'flex h-7 w-7 shrink-0 items-center justify-center rounded-full',
+                            alerts.belumUploadCount > 0
+                              ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                              : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
+                          )}
+                        >
+                          {alerts.belumUploadCount > 0 ? (
+                            <ReceiptText className="h-3.5 w-3.5" />
+                          ) : (
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                          )}
+                        </span>
+                      </Link>
+
+                      <Link
+                        href="/payment"
+                        className="glass-subcard flex items-center justify-between gap-2 rounded-2xl px-3 py-2.5 transition hover:border-[var(--brand-primary)]"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate text-[10px] font-semibold text-[var(--text-secondary)]">
+                            Tunggu Excel
+                          </p>
+                          <p className="text-base font-bold text-[var(--text-primary)]">
+                            {isPaymentsLoading
+                              ? '...'
+                              : formatNumber(alerts.menungguExcelCount)}
+                          </p>
+                        </div>
+                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
+                          <Hourglass className="h-3.5 w-3.5" />
+                        </span>
+                      </Link>
+
+                      <Link
+                        href="/stock-opname"
+                        className="glass-subcard flex items-center justify-between gap-2 rounded-2xl px-3 py-2.5 transition hover:border-[var(--brand-primary)]"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate text-[10px] font-semibold text-[var(--text-secondary)]">
+                            SO Perlu Cek
+                          </p>
+                          <p className="text-base font-bold text-[var(--text-primary)]">
+                            {isOpnamesLoading
+                              ? '...'
+                              : formatNumber(alerts.soPerluCekCount)}
+                          </p>
+                        </div>
+                        <span
+                          className={cn(
+                            'flex h-7 w-7 shrink-0 items-center justify-center rounded-full',
+                            alerts.soPerluCekCount > 0
+                              ? 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
+                              : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
+                          )}
+                        >
+                          {alerts.soPerluCekCount > 0 ? (
+                            <AlertTriangle className="h-3.5 w-3.5" />
+                          ) : (
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                          )}
+                        </span>
+                      </Link>
+
+                      <a
+                        href="#stok-canvasser"
+                        className="glass-subcard flex items-center justify-between gap-2 rounded-2xl px-3 py-2.5 transition hover:border-[var(--brand-primary)]"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate text-[10px] font-semibold text-[var(--text-secondary)]">
+                            Update Hari Ini
+                          </p>
+                          <p className="text-base font-bold text-[var(--text-primary)]">
+                            {isLoading
+                              ? '...'
+                              : `${alerts.updatedTodayCount}/${alerts.totalCanvassers}`}
+                          </p>
+                        </div>
+                        <span
+                          className={cn(
+                            'flex h-7 w-7 shrink-0 items-center justify-center rounded-full',
+                            gudangIsToday
+                              ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
+                              : 'bg-blue-500/15 text-[var(--brand-primary)]'
+                          )}
+                        >
+                          <Clock className="h-3.5 w-3.5" />
+                        </span>
+                      </a>
+                    </div>
+                  </div>
+                ) : (
+                  /* Slide 2: Canvasser Distribution Overview inside Hero */
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <Users className="h-4 w-4 text-[var(--brand-primary)]" />
+                        <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                          Ringkasan Distribusi Canvasser
+                        </h3>
+                      </div>
+                      <span className="text-xs font-semibold text-[var(--brand-primary)]">
+                        {canvasserSummaries.length} Canvasser Aktif
+                      </span>
+                    </div>
+                    <div className="grid gap-2.5 sm:grid-cols-3">
+                      <div className="glass-subcard rounded-2xl p-4">
+                        <p className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                          Total Stok Alokasi
+                        </p>
+                        <p className="mt-1.5 text-2xl font-bold text-[var(--brand-primary)]">
+                          {formatNumber(alerts.totalAlokasi)}
+                        </p>
+                        <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+                          Unit siap jual di lapangan
+                        </p>
+                      </div>
+                      <div className="glass-subcard rounded-2xl p-4">
+                        <p className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                          Total Sell In
+                        </p>
+                        <p className="mt-1.5 text-2xl font-bold text-emerald-600 dark:text-emerald-400">
+                          {formatNumber(alerts.totalSellIn)}
+                        </p>
+                        <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+                          Unit terjual tercatat
+                        </p>
+                      </div>
+                      <div className="glass-subcard rounded-2xl p-4">
+                        <p className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                          Pending Payment
+                        </p>
+                        <p className="mt-1.5 text-lg font-bold text-amber-600 dark:text-amber-400">
+                          {formatRupiah(alerts.belumUploadNominal)}
+                        </p>
+                        <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+                          {alerts.belumUploadCount} transaksi belum resi
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Hero Bottom Row: Bottom-Left Status Pill + Bottom-Right Indicator Dots (exact wireframe match) */}
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 pt-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={cn(
+                      'inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold',
+                      gudangIsToday
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : 'glass-pill text-[var(--text-secondary)]'
+                    )}
+                  >
+                    <Clock className="h-3 w-3" />
+                    {isLoading
+                      ? 'Memuat...'
+                      : `Gudang: ${gudangUpdatedAt || 'Belum ada data'}`}
+                  </span>
+                  <Link
+                    href="/dashboard"
+                    className="glass-pill inline-flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold text-[var(--brand-primary)]"
+                  >
+                    <span>Rincian</span>
+                    <ArrowRight className="h-3 w-3" />
+                  </Link>
+                </div>
+
+                {/* Slide Indicator Dots */}
+                <div className="flex items-center gap-1.5" role="tablist" aria-label="Tampilan hero">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={heroView === 'gudang'}
+                    onClick={() => setHeroView('gudang')}
+                    title="Tampilan Stok Gudang"
+                    className={cn(
+                      'h-2 rounded-full transition-all duration-300',
+                      heroView === 'gudang'
+                        ? 'w-7 bg-[var(--brand-primary)]'
+                        : 'w-2 bg-[var(--brand-primary)]/35 hover:bg-[var(--brand-primary)]/60'
+                    )}
+                  />
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={heroView === 'ringkas'}
+                    onClick={() => setHeroView('ringkas')}
+                    title="Tampilan Ringkasan Distribusi"
+                    className={cn(
+                      'h-2 rounded-full transition-all duration-300',
+                      heroView === 'ringkas'
+                        ? 'w-7 bg-[var(--brand-primary)]'
+                        : 'w-2 bg-[var(--brand-primary)]/35 hover:bg-[var(--brand-primary)]/60'
+                    )}
+                  />
+                </div>
+              </div>
             </div>
-            <div className="lg:col-span-5">
+
+            {/* PANEL 2: Top-Right Vertical Feed — Aktivitas Terbaru */}
+            <div className="lg:col-span-4">
               <RecentActivityWidget
                 isAdmin={isAdmin}
                 syncLogs={syncLogs}
@@ -701,146 +823,100 @@ export default function HomePage() {
             </div>
           </section>
 
-          {/* Section Stok Gudang */}
-          <section className="mb-8">
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Package className="h-5 w-5 text-[var(--brand-primary)]" />
-                <h3 className="text-base font-semibold text-[var(--text-primary)] sm:text-lg">
-                  Stok Gudang
-                </h3>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <span
-                  className={cn(
-                    'inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium',
-                    gudangIsToday
-                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
-                      : 'border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-muted)]'
-                  )}
-                >
-                  <Clock className="h-3.5 w-3.5" />
-                  {isLoading
-                    ? 'Memuat...'
-                    : `Diperbarui: ${gudangUpdatedAt || 'Tidak ditemukan'}`}
-                </span>
-                <Link
-                  href="/dashboard"
-                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-1 text-xs font-semibold text-[var(--brand-primary)] transition hover:border-[var(--brand-primary)]"
-                >
-                  <span>Rincian</span>
-                  <ArrowRight className="h-3 w-3" />
-                </Link>
-              </div>
-            </div>
+          {/* ==============================================================
+           * BENTO ROW 2: 3 Floating Panels (1.35fr : 1fr : 1fr)
+           * ============================================================== */}
+          <section className="grid gap-3.5 lg:grid-cols-[1.35fr_1fr_1fr]">
+            {/* PANEL 3: Bottom-Left Medium — Payment Summary */}
+            <PaymentSummaryWidget
+              records={paymentRecords}
+              pendingUploads={pendingUploads}
+              isLoading={isPaymentsLoading}
+              currentMonthPrefix={timeCtx.currentMonthPrefix}
+              currentMonthLabel={timeCtx.currentMonthLabel}
+            />
 
-            {/* Filter Pills */}
-            <div className="mb-5 flex flex-wrap items-center gap-3">
-              <div className="inline-flex rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-1">
-                {(
-                  [
-                    ['kartu-perdana', 'KARTU PERDANA'],
-                    ['voucher', 'VOUCHER'],
-                  ] as const
-                ).map(([val, label]) => (
-                  <button
-                    key={val}
-                    type="button"
-                    onClick={() => setJenisFilter(val)}
-                    className={cn(
-                      'rounded-lg px-3.5 py-1.5 text-xs font-semibold transition',
-                      jenisFilter === val
-                        ? 'bg-[var(--brand-primary)] text-white shadow-xs'
-                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                    )}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+            {/* PANEL 4: Bottom-Middle Compact — Status & Nested Glass Control Card */}
+            <div className="glass-panel flex h-full flex-col justify-between p-4 sm:p-5">
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--brand-primary)]/12 px-3 py-1 text-[11px] font-bold text-[var(--brand-primary)]">
+                    <Users className="h-3.5 w-3.5" />
+                    Distribusi Tim
+                  </span>
+                  <span className="text-[11px] font-semibold text-[var(--text-muted)]">
+                    {canvasserSummaries.length} aktif
+                  </span>
+                </div>
 
-              <div className="inline-flex rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-1">
-                {(
-                  [
-                    ['kosongan', 'KOSONGAN'],
-                    ['paket', 'PAKET'],
-                  ] as const
-                ).map(([val, label]) => (
-                  <button
-                    key={val}
-                    type="button"
-                    onClick={() => setTipeFilter(val)}
-                    className={cn(
-                      'rounded-lg px-3.5 py-1.5 text-xs font-semibold transition',
-                      tipeFilter === val
-                        ? 'bg-[var(--brand-primary)] text-white shadow-xs'
-                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                    )}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Summary Cards */}
-            {isLoading ? (
-              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
-                {[1, 2, 3].map((n) => (
-                  <div
-                    key={n}
-                    className="surface-card h-28 animate-pulse bg-slate-200/60 dark:bg-slate-800/60"
-                  />
-                ))}
-              </div>
-            ) : (
-              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
-                {gudangCards.map((card) => (
-                  <div
-                    key={card.key}
-                    onClick={() => {
-                      if (card.clickable && card.providerKey) {
-                        setSelectedProviderModal(card.providerKey);
-                      }
-                    }}
-                    className={cn(
-                      'surface-card flex flex-col justify-between p-5 transition',
-                      card.clickable &&
-                        'cursor-pointer hover:-translate-y-0.5 hover:border-[var(--brand-primary)]'
-                    )}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
-                        {card.label}
-                      </span>
-                      {card.clickable && (
-                        <ChevronRight className="h-4 w-4 text-[var(--brand-primary)]" />
-                      )}
-                    </div>
-                    <p className="mt-3 text-2xl font-bold text-[var(--text-primary)] sm:text-3xl">
-                      {formatNumber(card.amount)}
+                <div className="mt-3.5 grid grid-cols-2 gap-2.5">
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      Alokasi
                     </p>
-                    {card.clickable && (
-                      <span className="mt-1 text-[11px] font-medium text-[var(--brand-primary)]">
-                        Klik untuk rincian paket
-                      </span>
-                    )}
+                    <p className="mt-0.5 text-xl font-bold text-[var(--brand-primary)]">
+                      {isLoading ? '...' : formatNumber(alerts.totalAlokasi)}
+                    </p>
                   </div>
-                ))}
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      Sell In
+                    </p>
+                    <p className="mt-0.5 text-xl font-bold text-emerald-600 dark:text-emerald-400">
+                      {isLoading ? '...' : formatNumber(alerts.totalSellIn)}
+                    </p>
+                  </div>
+                </div>
               </div>
-            )}
+
+              {/* Nested Inner Glass Sub-Card (exact wireframe bottom-middle structure) */}
+              <div className="glass-subcard mt-4 space-y-3 rounded-[20px] p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-bold text-[var(--text-primary)]">
+                      Kaca {bgSettings.glassMode === 'crystal' ? 'Crystal' : 'Frosted'}
+                    </p>
+                    <p className="truncate text-[10px] text-[var(--text-muted)]">
+                      {bgSettings.glassMode === 'crystal'
+                        ? 'Bening mengambang'
+                        : 'Buram lembut pastel'}
+                    </p>
+                  </div>
+                  <GlassToggleSwitch
+                    checked={bgSettings.glassMode === 'frosted'}
+                    onChange={toggleGlassMode}
+                    ariaLabel="Ganti mode transparansi kaca"
+                  />
+                </div>
+
+                <a
+                  href="#stok-canvasser"
+                  className="flex w-full items-center justify-center gap-1.5 rounded-full bg-gradient-to-r from-[#5da3f5] to-[#4a90e2] px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-blue-400/25 transition hover:brightness-105"
+                >
+                  <span>Daftar Canvasser</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </a>
+              </div>
+            </div>
+
+            {/* PANEL 5: Bottom-Right Compact — Background Switcher Controls */}
+            <BackgroundControlCard onOpenStudio={() => setBgStudioOpen(true)} />
           </section>
 
-          {/* Section Stok Canvasser dengan Search & Sort */}
-          <section id="stok-canvasser">
+          {/* ==============================================================
+           * DIRECTORY SECTION: Floating Stok Canvasser Cards
+           * ============================================================== */}
+          <section id="stok-canvasser" className="glass-panel p-4 sm:p-5">
             <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <Users className="h-5 w-5 text-[var(--brand-primary)]" />
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--brand-primary)]/14 text-[var(--brand-primary)]">
+                  <Users className="h-4 w-4" />
+                </span>
                 <div>
-                  <h3 className="text-base font-semibold text-[var(--text-primary)] sm:text-lg">
+                  <h3 className="text-sm font-bold text-[var(--text-primary)] sm:text-base">
                     Stok Canvasser
                   </h3>
-                  <p className="text-xs text-[var(--text-muted)]">
+                  <p className="text-[11px] text-[var(--text-muted)]">
                     {canvasserSummaries.length} aktif • Total Alokasi{' '}
                     {formatNumber(alerts.totalAlokasi)} • Sell In{' '}
                     {formatNumber(alerts.totalSellIn)}
@@ -856,7 +932,7 @@ export default function HomePage() {
                     value={canvasserSearch}
                     onChange={(e) => setCanvasserSearch(e.target.value)}
                     placeholder="Cari canvasser..."
-                    className="w-44 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] py-1.5 pl-8 pr-3 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)] sm:w-52"
+                    className="w-44 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] py-1.5 pl-8 pr-3 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)] sm:w-52"
                   />
                 </div>
                 <select
@@ -865,7 +941,7 @@ export default function HomePage() {
                     setCanvasserSort(e.target.value as CanvasserSortMode)
                   }
                   aria-label="Urutkan canvasser"
-                  className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
+                  className="rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
                 >
                   <option value="name">Urut: Nama (A-Z)</option>
                   <option value="alokasi">Urut: Alokasi Terbanyak</option>
@@ -876,38 +952,38 @@ export default function HomePage() {
             </div>
 
             {isLoading ? (
-              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {[1, 2, 3].map((n) => (
                   <div
                     key={n}
-                    className="surface-card h-44 animate-pulse bg-slate-200/60 dark:bg-slate-800/60"
+                    className="glass-subcard h-40 animate-pulse rounded-2xl"
                   />
                 ))}
               </div>
             ) : visibleCanvassers.length === 0 ? (
-              <div className="surface-card p-8 text-center text-sm text-[var(--text-muted)]">
+              <div className="glass-subcard rounded-2xl p-8 text-center text-sm text-[var(--text-muted)]">
                 {canvasserSearch.trim()
                   ? `Tidak ada canvasser dengan nama "${canvasserSearch}".`
                   : 'Belum ada data stok canvasser.'}
               </div>
             ) : (
-              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {visibleCanvassers.map((c) => (
                   <div
                     key={c.name}
-                    className="surface-card flex flex-col justify-between p-5 transition hover:border-[var(--brand-primary)]/60"
+                    className="glass-subcard flex flex-col justify-between rounded-2xl p-4 transition hover:-translate-y-0.5 hover:border-[var(--brand-primary)]/70"
                   >
                     <div>
-                      <div className="mb-4 flex items-start justify-between gap-2">
-                        <h4 className="text-base font-bold text-[var(--text-primary)]">
+                      <div className="mb-3 flex items-start justify-between gap-2">
+                        <h4 className="text-sm font-bold text-[var(--text-primary)]">
                           {c.name}
                         </h4>
                         <span
                           className={cn(
-                            'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium',
+                            'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold',
                             c.isToday
-                              ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
-                              : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-white/60 text-[var(--text-muted)] dark:bg-slate-800/70'
                           )}
                         >
                           <Clock className="h-3 w-3" />
@@ -915,20 +991,20 @@ export default function HomePage() {
                         </span>
                       </div>
 
-                      <div className="mb-4 grid grid-cols-2 gap-3">
-                        <div className="rounded-xl bg-[var(--bg-page)] p-3">
-                          <p className="text-[11px] font-medium text-[var(--text-secondary)]">
+                      <div className="mb-3.5 grid grid-cols-2 gap-2.5">
+                        <div className="rounded-xl bg-[var(--bg-surface)] px-3 py-2">
+                          <p className="text-[10px] font-medium text-[var(--text-secondary)]">
                             Stok Alokasi
                           </p>
-                          <p className="mt-0.5 text-xl font-bold text-[var(--brand-primary)]">
+                          <p className="mt-0.5 text-lg font-bold text-[var(--brand-primary)]">
                             {formatNumber(c.alokasi)}
                           </p>
                         </div>
-                        <div className="rounded-xl bg-[var(--bg-page)] p-3">
-                          <p className="text-[11px] font-medium text-[var(--text-secondary)]">
+                        <div className="rounded-xl bg-[var(--bg-surface)] px-3 py-2">
+                          <p className="text-[10px] font-medium text-[var(--text-secondary)]">
                             Stok Sell In
                           </p>
-                          <p className="mt-0.5 text-xl font-bold text-emerald-600 dark:text-emerald-400">
+                          <p className="mt-0.5 text-lg font-bold text-emerald-600 dark:text-emerald-400">
                             {formatNumber(c.sellIn)}
                           </p>
                         </div>
@@ -939,13 +1015,13 @@ export default function HomePage() {
                       <button
                         type="button"
                         onClick={() => setSelectedCanvasserModal(c.name)}
-                        className="flex-1 rounded-xl bg-[var(--brand-primary)] px-3 py-2 text-xs font-semibold text-white transition hover:bg-[var(--brand-primary-dark)]"
+                        className="flex-1 rounded-full bg-gradient-to-r from-[#5da3f5] to-[#4a90e2] px-3 py-2 text-xs font-semibold text-white shadow-xs transition hover:brightness-105"
                       >
                         Lihat Detail
                       </button>
                       <Link
                         href={`/canvasser/${encodeURIComponent(c.name)}`}
-                        className="inline-flex items-center justify-center rounded-xl border border-[var(--border-color)] px-3 py-2 text-xs font-semibold text-[var(--text-secondary)] transition hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)]"
+                        className="glass-pill inline-flex items-center justify-center rounded-full px-3 py-2 text-xs font-semibold text-[var(--text-secondary)]"
                         title="Buka halaman rinci"
                       >
                         <ArrowRight className="h-4 w-4" />
@@ -956,8 +1032,14 @@ export default function HomePage() {
               </div>
             )}
           </section>
-        </>
+        </div>
       )}
+
+      {/* Background Studio Modal triggered from Bento Card */}
+      <BackgroundStudioModal
+        open={bgStudioOpen}
+        onClose={() => setBgStudioOpen(false)}
+      />
 
       {/* Modal Rincian Paket Gudang */}
       <Modal
@@ -1014,7 +1096,7 @@ export default function HomePage() {
             <div className="flex justify-end">
               <Link
                 href={`/canvasser/${encodeURIComponent(selectedCanvasserModal)}`}
-                className="inline-flex items-center gap-2 rounded-xl bg-[var(--brand-primary)] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[var(--brand-primary-dark)]"
+                className="inline-flex items-center gap-2 rounded-full bg-[var(--brand-primary)] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[var(--brand-primary-dark)]"
               >
                 <span>Lihat Halaman Rinci</span>
                 <ArrowRight className="h-4 w-4" />
@@ -1065,7 +1147,7 @@ export default function HomePage() {
                               items: alokasiItems,
                             })
                           }
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-color)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)]"
+                          className="glass-pill inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium text-[var(--text-primary)]"
                         >
                           <QrCode className="h-3.5 w-3.5" />
                           <span>Detail SN</span>

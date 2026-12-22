@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  countReceiptsForGroup,
   deletePaymentUpload,
   getPaymentUploadById,
   listPaymentUploads,
+  MAX_RECEIPTS_PER_PAYMENT_GROUP,
   resolveCanvasserIdentityFromPayments,
   savePaymentUpload,
 } from '@/lib/data/payment-service';
@@ -126,9 +128,38 @@ export async function POST(request: NextRequest) {
     const rawTransferDate = String(formData.get('transferDate') || '').trim();
     const catatan = String(formData.get('catatan') || '').trim();
 
-    const fileField = formData.get('resi');
-    const rawResiFile =
-      fileField instanceof File && fileField.size > 0 ? fileField : null;
+    const rawResiFiles = formData
+      .getAll('resi')
+      .filter((entry): entry is File => entry instanceof File && entry.size > 0);
+
+    type PerFileMeta = {
+      senderName?: string;
+      transferDate?: string;
+      catatan?: string;
+    };
+    let parsedItemMeta: PerFileMeta[] = [];
+    const rawItemMeta = String(formData.get('itemMeta') || '').trim();
+    if (rawItemMeta) {
+      try {
+        const parsed = JSON.parse(rawItemMeta);
+        if (Array.isArray(parsed)) {
+          parsedItemMeta = parsed.map((entry) => ({
+            senderName:
+              typeof entry?.senderName === 'string'
+                ? entry.senderName.replace(/\s+/g, ' ').trim()
+                : '',
+            transferDate:
+              typeof entry?.transferDate === 'string'
+                ? entry.transferDate.trim()
+                : '',
+            catatan:
+              typeof entry?.catatan === 'string' ? entry.catatan.trim() : '',
+          }));
+        }
+      } catch {
+        parsedItemMeta = [];
+      }
+    }
 
     if (!targetDate || !ISO_DATE_RE.test(targetDate)) {
       return NextResponse.json(
@@ -145,17 +176,16 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (!senderName) {
-      return NextResponse.json(
-        { error: 'Nama Pengirim wajib diisi sebelum upload bukti payment.' },
-        { status: 400 }
-      );
-    }
-
     const isAdminUser = !isNeonAuthConfigured() || user?.role === 'admin';
 
     // Validasi kepemilikan jika sedang mengedit upload yang sudah ada
     if (id) {
+      if (!senderName) {
+        return NextResponse.json(
+          { error: 'Nama Pengirim wajib diisi sebelum upload bukti payment.' },
+          { status: 400 }
+        );
+      }
       const existing = await getPaymentUploadById(id);
       if (!existing) {
         return NextResponse.json(
@@ -185,11 +215,34 @@ export async function POST(request: NextRequest) {
           );
         }
       }
-    } else if (!rawResiFile) {
-      return NextResponse.json(
-        { error: 'Foto atau PDF bukti payment wajib dipilih.' },
-        { status: 400 }
-      );
+    } else {
+      if (rawResiFiles.length === 0) {
+        return NextResponse.json(
+          { error: 'Foto atau PDF bukti payment wajib dipilih.' },
+          { status: 400 }
+        );
+      }
+      for (let i = 0; i < rawResiFiles.length; i++) {
+        const meta = parsedItemMeta[i];
+        const effSender = meta?.senderName || senderName;
+        const effTransferDate = meta?.transferDate || transferDate;
+        if (!effSender) {
+          return NextResponse.json(
+            {
+              error: `Nama Pengirim wajib diisi untuk bukti ke-${i + 1}.`,
+            },
+            { status: 400 }
+          );
+        }
+        if (!ISO_DATE_RE.test(effTransferDate)) {
+          return NextResponse.json(
+            {
+              error: `Tanggal Transfer pada bukti ke-${i + 1} harus menggunakan format tanggal valid.`,
+            },
+            { status: 400 }
+          );
+        }
+      }
     }
 
     // Terapkan batas role untuk Canvasser & Supervisor
@@ -277,49 +330,136 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    let uploadedResi:
-      | {
-          key: string;
-          filename: string;
-          mimeType: string;
-          size: number;
-          storage: 's3' | 'local';
-        }
-      | null = null;
+    if (id) {
+      const singleFile = rawResiFiles[0] ?? null;
+      let uploadedResi:
+        | {
+            key: string;
+            filename: string;
+            mimeType: string;
+            size: number;
+            storage: 's3' | 'local';
+          }
+        | null = null;
 
-    if (rawResiFile) {
-      const arrayBuffer = await rawResiFile.arrayBuffer();
+      if (singleFile) {
+        const arrayBuffer = await singleFile.arrayBuffer();
+        const buffer = Buffer.from(arrayBuffer);
+        uploadedResi = await uploadReceiptToStorage({
+          buffer,
+          filename: singleFile.name || 'resi',
+          mimeType: singleFile.type || 'application/octet-stream',
+          paymentCode: `UPL-${targetDate.replace(/-/g, '')}`,
+          spv,
+          canvasserName,
+          paymentDate: targetDate,
+          senderName,
+          transferDate,
+        });
+      }
+
+      const result = await savePaymentUpload({
+        id,
+        targetDate,
+        spv,
+        canvasserId,
+        canvasserName,
+        senderName,
+        transferDate,
+        catatan,
+        resi: uploadedResi,
+        createdById: user?.id ?? null,
+        createdByName: user?.name || 'Admin',
+      });
+
+      return NextResponse.json(
+        {
+          ...result,
+          uploads: [result.upload],
+          addedCount: 1,
+        },
+        { status: 200 }
+      );
+    }
+
+    // Validasi kuota maksimal bukti per grup harian SEBELUM upload ke Object Storage
+    const existingGroupCount = await countReceiptsForGroup({
+      targetDate,
+      canvasserId,
+      canvasserName,
+    });
+    if (existingGroupCount + rawResiFiles.length > MAX_RECEIPTS_PER_PAYMENT_GROUP) {
+      const remainingSlots = Math.max(
+        0,
+        MAX_RECEIPTS_PER_PAYMENT_GROUP - existingGroupCount
+      );
+      return NextResponse.json(
+        {
+          error:
+            remainingSlots === 0
+              ? `Tagihan ini sudah mencapai batas maksimal ${MAX_RECEIPTS_PER_PAYMENT_GROUP} bukti transfer.`
+              : `Maksimal ${MAX_RECEIPTS_PER_PAYMENT_GROUP} bukti transfer per tagihan harian (saat ini sudah ada ${existingGroupCount}, sisa slot ${remainingSlots} file).`,
+        },
+        { status: 400 }
+      );
+    }
+
+    const savedUploads = [];
+    let matchedImmediately = false;
+    let matchedCount = 0;
+    let storage: 'neon' | 'local_file' = 'neon';
+
+    for (let i = 0; i < rawResiFiles.length; i++) {
+      const file = rawResiFiles[i];
+      const meta = parsedItemMeta[i];
+      const effSender = meta?.senderName || senderName;
+      const effTransferDate = meta?.transferDate || transferDate;
+      const effNote = meta?.catatan || catatan;
+
+      const arrayBuffer = await file.arrayBuffer();
       const buffer = Buffer.from(arrayBuffer);
-      uploadedResi = await uploadReceiptToStorage({
+      const uploadedResi = await uploadReceiptToStorage({
         buffer,
-        filename: rawResiFile.name || 'resi',
-        mimeType: rawResiFile.type || 'application/octet-stream',
+        filename: file.name || 'resi',
+        mimeType: file.type || 'application/octet-stream',
         paymentCode: `UPL-${targetDate.replace(/-/g, '')}`,
         spv,
         canvasserName,
         paymentDate: targetDate,
-        senderName,
-        transferDate,
+        senderName: effSender,
+        transferDate: effTransferDate,
       });
+
+      const saved = await savePaymentUpload({
+        targetDate,
+        spv,
+        canvasserId,
+        canvasserName,
+        senderName: effSender,
+        transferDate: effTransferDate,
+        catatan: effNote,
+        resi: uploadedResi,
+        createdById: user?.id ?? null,
+        createdByName: user?.name || 'Admin',
+      });
+      savedUploads.push(saved.upload);
+      matchedImmediately = matchedImmediately || saved.matchedImmediately;
+      matchedCount = Math.max(matchedCount, saved.matchedCount);
+      storage = saved.storage;
     }
 
-    const result = await savePaymentUpload({
-      id,
-      targetDate,
-      spv,
-      canvasserId,
-      canvasserName,
-      senderName,
-      transferDate,
-      catatan,
-      resi: uploadedResi,
-      createdById: user?.id ?? null,
-      createdByName: user?.name || 'Admin',
-    });
-
-    return NextResponse.json(result, {
-      status: id || result.replacedExistingPending ? 200 : 201,
-    });
+    return NextResponse.json(
+      {
+        upload: savedUploads[0],
+        uploads: savedUploads,
+        addedCount: savedUploads.length,
+        matchedImmediately,
+        matchedCount,
+        replacedExistingPending: false,
+        storage,
+      },
+      { status: 201 }
+    );
   } catch (error) {
     console.error('[API /api/payments/uploads POST]', error);
     return NextResponse.json(

@@ -22,11 +22,11 @@ import {
   Search,
   ShieldCheck,
   Package,
-  Camera,
   Calendar,
   UserCheck,
   SlidersHorizontal,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Layers,
   LogIn,
@@ -56,16 +56,25 @@ import {
 } from '@/hooks/use-payments';
 import { PaymentExportActions } from '@/components/payment-export-actions';
 import {
+  createQueuedReceiptFile,
+  PaymentReceiptQueue,
+  revokeQueuedReceiptUrls,
+  type QueuedReceiptFile,
+} from '@/components/payment-receipt-queue';
+import {
   checkReceiptOwnership,
   type ReceiptOwnershipTarget,
 } from '@/lib/auth/receipt-access';
 import { doesUploadMatchPaymentRow } from '@/lib/payment-match';
 import { cn, formatNumber, formatRupiah } from '@/lib/utils';
 import type {
+  PaymentReceiptItem,
   PaymentRecord,
   PaymentStatus,
   PaymentUploadRecord,
 } from '@/types/stock';
+
+const MAX_RECEIPTS_PER_GROUP = 10;
 
 interface PaymentDateGroup {
   groupKey: string;
@@ -82,6 +91,8 @@ interface PaymentDateGroup {
   isPartialUpload: boolean;
   isPreUpload: boolean;
   preUpload: PaymentUploadRecord | null;
+  preUploads: PaymentUploadRecord[];
+  receipts: PaymentReceiptItem[];
   primaryResiRecord: PaymentRecord | null;
   senderName: string;
   transferDate: string | null;
@@ -89,9 +100,80 @@ interface PaymentDateGroup {
   firstRowNo: number | null;
 }
 
+function uploadToReceiptItem(upload: PaymentUploadRecord): PaymentReceiptItem {
+  return {
+    id: upload.id,
+    kode: upload.kode,
+    senderName: upload.senderName,
+    transferDate: upload.transferDate || null,
+    catatan: upload.catatan,
+    resiKey: upload.resiKey,
+    resiFilename: upload.resiFilename,
+    resiMimeType: upload.resiMimeType,
+    resiSize: upload.resiSize,
+    resiStorage: upload.resiStorage,
+    createdByName: upload.createdByName,
+    createdAt: upload.createdAt,
+    updatedAt: upload.updatedAt,
+  };
+}
+
+function collectGroupReceipts(records: PaymentRecord[]): PaymentReceiptItem[] {
+  const list: PaymentReceiptItem[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const rec of records) {
+    if (rec.receipts && rec.receipts.length > 0) {
+      for (const r of rec.receipts) {
+        if (!r.resiKey || seenKeys.has(r.resiKey)) continue;
+        seenKeys.add(r.resiKey);
+        list.push(r);
+      }
+    } else if (rec.resiKey && !seenKeys.has(rec.resiKey)) {
+      seenKeys.add(rec.resiKey);
+      list.push({
+        id: rec.id,
+        kode: rec.kode,
+        senderName: rec.senderName || '',
+        transferDate: rec.transferDate || null,
+        catatan: rec.catatan || '',
+        resiKey: rec.resiKey,
+        resiFilename: rec.resiFilename || 'resi',
+        resiMimeType: rec.resiMimeType || 'application/octet-stream',
+        resiSize: rec.resiSize ?? 0,
+        resiStorage: rec.resiStorage === 'local' ? 'local' : 's3',
+        createdByName: rec.createdByName || 'Admin',
+        createdAt: rec.createdAt,
+        updatedAt: rec.updatedAt,
+      });
+    }
+  }
+  return list;
+}
+
+function summarizeReceiptSenders(
+  receipts: PaymentReceiptItem[],
+  fallback: string
+): string {
+  const seen = new Set<string>();
+  const names: string[] = [];
+  for (const r of receipts) {
+    const clean = r.senderName.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    names.push(clean);
+  }
+  if (names.length > 0) return names.join(', ');
+  return fallback;
+}
+
 function uploadToSyntheticPaymentRecord(
-  upload: PaymentUploadRecord
+  upload: PaymentUploadRecord,
+  allGroupReceipts?: PaymentReceiptItem[]
 ): PaymentRecord {
+  const receipts = allGroupReceipts ?? [uploadToReceiptItem(upload)];
   return {
     id: upload.id,
     kode: upload.kode,
@@ -106,7 +188,7 @@ function uploadToSyntheticPaymentRecord(
     metode: 'Transfer Bank',
     nominal: 0,
     status: 'menunggu_excel',
-    senderName: upload.senderName,
+    senderName: summarizeReceiptSenders(receipts, upload.senderName),
     transferDate: upload.transferDate,
     catatan: upload.catatan,
     sourceFileId: null,
@@ -116,6 +198,7 @@ function uploadToSyntheticPaymentRecord(
     resiMimeType: upload.resiMimeType,
     resiSize: upload.resiSize,
     resiStorage: upload.resiStorage,
+    receipts,
     createdByName: upload.createdByName,
     createdAt: upload.createdAt,
     updatedAt: upload.updatedAt,
@@ -330,7 +413,9 @@ export default function PaymentPage() {
   const [standaloneSenderName, setStandaloneSenderName] = useState('');
   const [standaloneTransferDate, setStandaloneTransferDate] = useState('');
   const [standaloneNote, setStandaloneNote] = useState('');
-  const [standaloneFile, setStandaloneFile] = useState<File | null>(null);
+  const [standaloneQueue, setStandaloneQueue] = useState<QueuedReceiptFile[]>(
+    []
+  );
 
   // Form Modal State (Tambah / Edit lengkap — khusus Admin)
   const [formOpen, setFormOpen] = useState(false);
@@ -355,26 +440,33 @@ export default function PaymentPage() {
   // Detail Modal State (daftar produk & qty per Canvasser + Tanggal)
   const [detailGroupKey, setDetailGroupKey] = useState<string | null>(null);
 
-  // Quick Upload Resi Modal State (1 resi otomatis untuk semua produk di tanggal tsb)
+  // Quick Upload Resi Modal State (multi-resi otomatis untuk semua produk di tanggal tsb)
   const [quickResiGroup, setQuickResiGroup] =
     useState<PaymentDateGroup | null>(null);
-  const [quickResiFile, setQuickResiFile] = useState<File | null>(null);
+  const [quickResiQueue, setQuickResiQueue] = useState<QueuedReceiptFile[]>([]);
   const [quickSenderName, setQuickSenderName] = useState('');
   const [quickTransferDate, setQuickTransferDate] = useState('');
   const [quickResiNote, setQuickResiNote] = useState('');
 
-  // Preview Resi Modal State
+  // Preview Resi Modal State (galeri multi-bukti)
   const [previewTarget, setPreviewTarget] = useState<{
     record: PaymentRecord;
     group?: PaymentDateGroup;
+    receipts: PaymentReceiptItem[];
+    activeIndex: number;
   } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewData, setPreviewData] = useState<{
-    url: string;
-    filename: string;
-    mimeType: string;
-    storage: string;
-  } | null>(null);
+  const [previewDataMap, setPreviewDataMap] = useState<
+    Record<
+      string,
+      {
+        url: string;
+        filename: string;
+        mimeType: string;
+        storage: string;
+      }
+    >
+  >({});
 
   const resiPreviewUrl = useMemo(() => {
     if (!resiFile || !resiFile.type.startsWith('image/')) return null;
@@ -385,28 +477,6 @@ export default function PaymentPage() {
     if (!resiPreviewUrl) return;
     return () => URL.revokeObjectURL(resiPreviewUrl);
   }, [resiPreviewUrl]);
-
-  const quickResiPreview = useMemo(() => {
-    if (!quickResiFile || !quickResiFile.type.startsWith('image/')) return null;
-    return URL.createObjectURL(quickResiFile);
-  }, [quickResiFile]);
-
-  useEffect(() => {
-    if (!quickResiPreview) return;
-    return () => URL.revokeObjectURL(quickResiPreview);
-  }, [quickResiPreview]);
-
-  const standaloneFilePreview = useMemo(() => {
-    if (!standaloneFile || !standaloneFile.type.startsWith('image/')) {
-      return null;
-    }
-    return URL.createObjectURL(standaloneFile);
-  }, [standaloneFile]);
-
-  useEffect(() => {
-    if (!standaloneFilePreview) return;
-    return () => URL.revokeObjectURL(standaloneFilePreview);
-  }, [standaloneFilePreview]);
 
   const rawRecords = useMemo(
     () => paymentData?.records ?? [],
@@ -630,13 +700,63 @@ export default function PaymentPage() {
       )
     );
     if (matched.length === 0) return null;
+    const existingReceipts = collectGroupReceipts(matched);
     return {
       count: matched.length,
       totalNominal: matched.reduce((sum, r) => sum + r.nominal, 0),
       totalQty: matched.reduce((sum, r) => sum + r.totalProduct, 0),
+      existingReceiptCount: existingReceipts.length,
     };
   }, [
     rawRecords,
+    standaloneTargetDate,
+    standaloneCanvasserId,
+    standaloneCanvasserName,
+  ]);
+
+  const standaloneExistingReceiptCount = useMemo(() => {
+    const cleanDate = standaloneTargetDate.trim();
+    const cleanCanv = standaloneCanvasserName.trim();
+    if (!cleanDate || !cleanCanv) return 0;
+    const keys = new Set<string>();
+    if (standaloneLiveExcelMatch) {
+      const matched = rawRecords.filter((r) =>
+        doesUploadMatchPaymentRow(
+          {
+            targetDate: cleanDate,
+            canvasserId: standaloneCanvasserId,
+            canvasserName: cleanCanv,
+          },
+          r
+        )
+      );
+      for (const r of collectGroupReceipts(matched)) {
+        keys.add(r.resiKey);
+      }
+    }
+    for (const u of pendingUploads) {
+      if (
+        doesUploadMatchPaymentRow(
+          {
+            targetDate: cleanDate,
+            canvasserId: standaloneCanvasserId,
+            canvasserName: cleanCanv,
+          },
+          {
+            date: u.targetDate,
+            canvasserId: u.canvasserId,
+            canvasserName: u.canvasserName,
+          }
+        )
+      ) {
+        keys.add(u.resiKey);
+      }
+    }
+    return keys.size;
+  }, [
+    standaloneLiveExcelMatch,
+    rawRecords,
+    pendingUploads,
     standaloneTargetDate,
     standaloneCanvasserId,
     standaloneCanvasserName,
@@ -811,6 +931,7 @@ export default function PaymentPage() {
         sortedItems.length > 0 && uploadedRecordCount === sortedItems.length;
       const isPartialUpload =
         uploadedRecordCount > 0 && uploadedRecordCount < sortedItems.length;
+      const groupReceipts = collectGroupReceipts(sortedItems);
 
       groups.push({
         groupKey,
@@ -827,15 +948,28 @@ export default function PaymentPage() {
         isPartialUpload,
         isPreUpload: false,
         preUpload: null,
+        preUploads: [],
+        receipts: groupReceipts,
         primaryResiRecord,
-        senderName: primaryResiRecord?.senderName || senderNameVal,
-        transferDate: primaryResiRecord?.transferDate || transferDateVal,
-        catatan: primaryResiRecord?.catatan || catatanVal,
+        senderName: summarizeReceiptSenders(
+          groupReceipts,
+          primaryResiRecord?.senderName || senderNameVal
+        ),
+        transferDate:
+          groupReceipts[0]?.transferDate ||
+          primaryResiRecord?.transferDate ||
+          transferDateVal,
+        catatan:
+          groupReceipts.find((r) => r.catatan)?.catatan ||
+          primaryResiRecord?.catatan ||
+          catatanVal,
         firstRowNo,
       });
     }
 
     // Gabungkan juga bukti payment mandiri yang belum punya data Excel (status: menunggu_excel)
+    // Kelompokkan per (Peruntukan Tanggal + Canvasser) agar multi-bukti muncul rapi dalam 1 baris grup
+    const preUploadMap = new Map<string, PaymentUploadRecord[]>();
     for (const u of pendingUploads) {
       if (filterMonth !== 'All' && !u.targetDate.startsWith(filterMonth)) continue;
       if (filterDate && u.targetDate !== filterDate) continue;
@@ -848,13 +982,31 @@ export default function PaymentPage() {
       ) {
         continue;
       }
+      const canvPart = (u.canvasserId || u.canvasserName).trim().toLowerCase();
+      const key = `${u.targetDate}::${canvPart}`;
+      const list = preUploadMap.get(key);
+      if (list) list.push(u);
+      else preUploadMap.set(key, [u]);
+    }
+
+    for (const [preKey, list] of preUploadMap.entries()) {
+      const sortedList = [...list].sort((a, b) =>
+        `${a.createdAt ?? ''}-${a.id}`.localeCompare(`${b.createdAt ?? ''}-${b.id}`)
+      );
+      const first = sortedList[0];
+      const preReceipts = sortedList.map(uploadToReceiptItem);
+      const spvVal = sortedList.find((u) => u.spv)?.spv ?? first.spv;
+      const canvIdVal =
+        sortedList.find((u) => u.canvasserId)?.canvasserId ?? first.canvasserId;
+      const noteVal =
+        sortedList.find((u) => u.catatan)?.catatan ?? first.catatan;
 
       groups.push({
-        groupKey: `preupload::${u.id}`,
-        date: u.targetDate,
-        spv: u.spv,
-        canvasserId: u.canvasserId,
-        canvasserName: u.canvasserName,
+        groupKey: `preupload::${preKey}`,
+        date: first.targetDate,
+        spv: spvVal,
+        canvasserId: canvIdVal,
+        canvasserName: first.canvasserName,
         records: [],
         productCount: 0,
         totalProductQty: 0,
@@ -863,11 +1015,13 @@ export default function PaymentPage() {
         uploadedRecordCount: 0,
         isPartialUpload: false,
         isPreUpload: true,
-        preUpload: u,
-        primaryResiRecord: uploadToSyntheticPaymentRecord(u),
-        senderName: u.senderName,
-        transferDate: u.transferDate,
-        catatan: u.catatan,
+        preUpload: first,
+        preUploads: sortedList,
+        receipts: preReceipts,
+        primaryResiRecord: uploadToSyntheticPaymentRecord(first, preReceipts),
+        senderName: summarizeReceiptSenders(preReceipts, first.senderName),
+        transferDate: first.transferDate,
+        catatan: noteVal,
         firstRowNo: null,
       });
     }
@@ -897,6 +1051,13 @@ export default function PaymentPage() {
         g.canvasserName.toLowerCase().includes(q) ||
         g.canvasserId.toLowerCase().includes(q) ||
         (g.preUpload?.kode ?? '').toLowerCase().includes(q) ||
+        g.receipts.some(
+          (rc) =>
+            rc.senderName.toLowerCase().includes(q) ||
+            rc.resiFilename.toLowerCase().includes(q) ||
+            rc.catatan.toLowerCase().includes(q) ||
+            rc.kode.toLowerCase().includes(q)
+        ) ||
         (g.isPreUpload && 'menunggu excel'.includes(q))
       ) {
         return true;
@@ -1020,8 +1181,9 @@ export default function PaymentPage() {
       });
     }
 
-    // Ikutkan pre-upload (Menunggu Excel) dalam export jika status cocok
+    // Ikutkan pre-upload (Menunggu Excel) dalam export jika status cocok (dikelompokkan per tanggal + canvasser)
     if (filterStatus === 'All' || filterStatus === 'menunggu_excel') {
+      const preExportMap = new Map<string, PaymentUploadRecord[]>();
       for (const u of pendingUploads) {
         if (filterSpv !== 'All' && !isSameFilterValue(u.spv, filterSpv)) {
           continue;
@@ -1032,24 +1194,43 @@ export default function PaymentPage() {
         ) {
           continue;
         }
+        const key = `${u.targetDate}::${(u.canvasserId || u.canvasserName)
+          .trim()
+          .toLowerCase()}`;
+        const bucket = preExportMap.get(key);
+        if (bucket) bucket.push(u);
+        else preExportMap.set(key, [u]);
+      }
+
+      for (const list of preExportMap.values()) {
+        const sorted = [...list].sort((a, b) =>
+          `${a.createdAt ?? ''}-${a.id}`.localeCompare(
+            `${b.createdAt ?? ''}-${b.id}`
+          )
+        );
+        const first = sorted[0];
+        const preReceipts = sorted.map(uploadToReceiptItem);
         if (q) {
           const hit =
-            u.targetDate.toLowerCase().includes(q) ||
-            u.spv.toLowerCase().includes(q) ||
-            u.senderName.toLowerCase().includes(q) ||
-            u.transferDate.toLowerCase().includes(q) ||
-            u.catatan.toLowerCase().includes(q) ||
-            u.canvasserName.toLowerCase().includes(q) ||
-            u.canvasserId.toLowerCase().includes(q) ||
-            u.kode.toLowerCase().includes(q) ||
+            first.targetDate.toLowerCase().includes(q) ||
+            first.spv.toLowerCase().includes(q) ||
+            first.canvasserName.toLowerCase().includes(q) ||
+            first.canvasserId.toLowerCase().includes(q) ||
+            sorted.some(
+              (u) =>
+                u.senderName.toLowerCase().includes(q) ||
+                u.transferDate.toLowerCase().includes(q) ||
+                u.catatan.toLowerCase().includes(q) ||
+                u.kode.toLowerCase().includes(q)
+            ) ||
             'menunggu excel'.includes(q);
           if (!hit) continue;
         }
         matchedGroups.push({
-          date: u.targetDate,
+          date: first.targetDate,
           firstRowNo: null,
-          canvasserName: u.canvasserName,
-          records: [uploadToSyntheticPaymentRecord(u)],
+          canvasserName: first.canvasserName,
+          records: [uploadToSyntheticPaymentRecord(first, preReceipts)],
         });
       }
     }
@@ -1226,6 +1407,12 @@ export default function PaymentPage() {
     setFormOpen(true);
   };
 
+  const closeQuickResiModal = () => {
+    revokeQueuedReceiptUrls(quickResiQueue);
+    setQuickResiQueue([]);
+    setQuickResiGroup(null);
+  };
+
   const openQuickResiModal = (group: PaymentDateGroup) => {
     if (!canUploadResi) return;
     const access = evaluateReceiptAccess(group);
@@ -1237,11 +1424,19 @@ export default function PaymentPage() {
       );
       return;
     }
+    if (group.receipts.length >= MAX_RECEIPTS_PER_GROUP) {
+      showToast(
+        `Tagihan ini sudah mencapai batas maksimal ${MAX_RECEIPTS_PER_GROUP} bukti transfer.`,
+        'warning'
+      );
+      return;
+    }
+    revokeQueuedReceiptUrls(quickResiQueue);
+    setQuickResiQueue([]);
     setQuickResiGroup(group);
-    setQuickResiFile(null);
-    setQuickSenderName(group.senderName || '');
-    setQuickTransferDate(group.transferDate || '');
-    setQuickResiNote(group.catatan || '');
+    setQuickSenderName(group.receipts[0]?.senderName || group.senderName || '');
+    setQuickTransferDate(group.transferDate || group.date || '');
+    setQuickResiNote('');
   };
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1252,11 +1447,51 @@ export default function PaymentPage() {
     setRemoveExistingResi(false);
   };
 
-  const handleQuickFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!validateReceiptFile(file)) return;
-    setQuickResiFile(file);
+  const handleQuickAddFiles = (files: File[]) => {
+    const existingCount = quickResiGroup?.receipts.length ?? 0;
+    const remainingSlots = Math.max(
+      0,
+      MAX_RECEIPTS_PER_GROUP - existingCount - quickResiQueue.length
+    );
+    if (remainingSlots <= 0) {
+      showToast(
+        `Maksimal ${MAX_RECEIPTS_PER_GROUP} bukti transfer per tagihan harian.`,
+        'warning'
+      );
+      return;
+    }
+    const validFiles = files.filter((f) => validateReceiptFile(f));
+    if (validFiles.length === 0) return;
+    const accepted = validFiles.slice(0, remainingSlots);
+    if (validFiles.length > remainingSlots) {
+      showToast(
+        `Hanya ${remainingSlots} file pertama yang ditambahkan (batas maks ${MAX_RECEIPTS_PER_GROUP} bukti per tagihan).`,
+        'warning'
+      );
+    }
+    setQuickResiQueue((prev) => [
+      ...prev,
+      ...accepted.map(createQueuedReceiptFile),
+    ]);
+  };
+
+  const handleQuickRemoveFile = (localId: string) => {
+    setQuickResiQueue((prev) => {
+      const target = prev.find((i) => i.localId === localId);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((i) => i.localId !== localId);
+    });
+  };
+
+  const handleQuickUpdateFile = (
+    localId: string,
+    patch: Partial<QueuedReceiptFile>
+  ) => {
+    setQuickResiQueue((prev) =>
+      prev.map((item) =>
+        item.localId === localId ? { ...item, ...patch } : item
+      )
+    );
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -1333,8 +1568,8 @@ export default function PaymentPage() {
       showToast('Tanggal Transfer wajib diisi sebelum upload.', 'warning');
       return;
     }
-    if (!quickResiFile) {
-      showToast('Pilih file foto atau PDF resi terlebih dahulu.', 'warning');
+    if (quickResiQueue.length === 0) {
+      showToast('Pilih minimal 1 file foto atau PDF resi terlebih dahulu.', 'warning');
       return;
     }
 
@@ -1346,21 +1581,47 @@ export default function PaymentPage() {
     formData.set('senderName', quickSenderName.trim());
     formData.set('transferDate', quickTransferDate.trim());
     formData.set('catatan', quickResiNote.trim());
-    formData.set('resi', quickResiFile);
+
+    const itemMeta = quickResiQueue.map((item) => ({
+      senderName:
+        item.useCustomMeta && item.senderName.trim()
+          ? item.senderName.trim()
+          : quickSenderName.trim(),
+      transferDate:
+        item.useCustomMeta && item.transferDate.trim()
+          ? item.transferDate.trim()
+          : quickTransferDate.trim(),
+      catatan:
+        item.useCustomMeta && item.catatan.trim()
+          ? item.catatan.trim()
+          : quickResiNote.trim(),
+    }));
+    formData.set('itemMeta', JSON.stringify(itemMeta));
+    for (const item of quickResiQueue) {
+      formData.append('resi', item.file);
+    }
 
     try {
       const res = await saveMutation.mutateAsync(formData);
-      const count = res.updatedCount ?? ids.length;
+      const added = res.addedCount ?? quickResiQueue.length;
+      const productCount = res.updatedCount ?? ids.length;
+      const hadExisting = quickResiGroup.receipts.length > 0;
       showToast(
-        count > 1
-          ? `Resi berhasil diunggah & diterapkan ke ${count} produk pada ${quickResiGroup.date}!`
+        hadExisting
+          ? `${added} bukti resi tambahan berhasil diunggah (total ${
+              quickResiGroup.receipts.length + added
+            } bukti untuk tanggal ${quickResiGroup.date})!`
+          : added > 1
+          ? `${added} bukti resi berhasil diunggah & diterapkan ke ${productCount} produk pada ${quickResiGroup.date}!`
+          : productCount > 1
+          ? `Resi berhasil diunggah & diterapkan ke ${productCount} produk pada ${quickResiGroup.date}!`
           : `Resi berhasil diunggah (${res.record.resiFilename || 'tersimpan'}). Status otomatis Sudah Upload!`,
         'success'
       );
-      setQuickResiGroup(null);
-      setQuickResiFile(null);
+      closeQuickResiModal();
       setQuickSenderName('');
       setQuickTransferDate('');
+      setQuickResiNote('');
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : 'Gagal mengunggah resi.',
@@ -1369,12 +1630,59 @@ export default function PaymentPage() {
     }
   };
 
+  const fetchReceiptPreviewData = async (receiptId: string) => {
+    if (previewDataMap[receiptId]) return;
+    setPreviewLoading(true);
+    try {
+      const res = await fetch(
+        `/api/payments/resi?id=${encodeURIComponent(receiptId)}`,
+        { cache: 'no-store' }
+      );
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Gagal memuat file resi.');
+      setPreviewDataMap((prev) => ({ ...prev, [receiptId]: json }));
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Gagal memuat resi.',
+        'error'
+      );
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
   const handleOpenPreview = async (
     rec: PaymentRecord,
-    group?: PaymentDateGroup
+    group?: PaymentDateGroup,
+    initialIndex = 0
   ) => {
-    if (!rec.resiKey) return;
-    const access = evaluateReceiptAccess(rec);
+    const receipts: PaymentReceiptItem[] =
+      group && group.receipts.length > 0
+        ? group.receipts
+        : rec.receipts && rec.receipts.length > 0
+        ? rec.receipts
+        : rec.resiKey
+        ? [
+            {
+              id: rec.id,
+              kode: rec.kode,
+              senderName: rec.senderName || '',
+              transferDate: rec.transferDate || null,
+              catatan: rec.catatan || '',
+              resiKey: rec.resiKey,
+              resiFilename: rec.resiFilename || 'resi',
+              resiMimeType: rec.resiMimeType || 'application/octet-stream',
+              resiSize: rec.resiSize ?? 0,
+              resiStorage: rec.resiStorage === 'local' ? 'local' : 's3',
+              createdByName: rec.createdByName || 'Admin',
+              createdAt: rec.createdAt,
+              updatedAt: rec.updatedAt,
+            },
+          ]
+        : [];
+    if (receipts.length === 0) return;
+
+    const access = evaluateReceiptAccess(group ?? rec);
     if (!access.allowed) {
       showToast(
         access.reason || 'Anda tidak memiliki izin membuka bukti resi ini.',
@@ -1382,25 +1690,115 @@ export default function PaymentPage() {
       );
       return;
     }
-    setPreviewTarget({ record: rec, group });
-    setPreviewData(null);
-    setPreviewLoading(true);
-    try {
-      const res = await fetch(
-        `/api/payments/resi?id=${encodeURIComponent(rec.id)}`,
-        { cache: 'no-store' }
+
+    const safeIdx = Math.max(0, Math.min(initialIndex, receipts.length - 1));
+    setPreviewTarget({
+      record: rec,
+      group,
+      receipts,
+      activeIndex: safeIdx,
+    });
+    await fetchReceiptPreviewData(receipts[safeIdx].id);
+  };
+
+  const handleSelectPreviewIndex = async (nextIdx: number) => {
+    if (!previewTarget) return;
+    const bounded = Math.max(
+      0,
+      Math.min(nextIdx, previewTarget.receipts.length - 1)
+    );
+    setPreviewTarget((prev) =>
+      prev ? { ...prev, activeIndex: bounded } : null
+    );
+    const nextReceipt = previewTarget.receipts[bounded];
+    if (nextReceipt) {
+      await fetchReceiptPreviewData(nextReceipt.id);
+    }
+  };
+
+  const handleDeleteSingleReceipt = async (
+    receipt: PaymentReceiptItem,
+    group?: PaymentDateGroup
+  ) => {
+    const isPendingGroup = Boolean(group?.isPreUpload);
+    if (!isPendingGroup && !isAdmin) {
+      showToast(
+        'Hanya Admin yang dapat menghapus bukti resi yang sudah match dengan Excel.',
+        'warning'
       );
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Gagal memuat file resi.');
-      setPreviewData(json);
+      return;
+    }
+
+    const ok = await confirm({
+      title: 'Hapus Bukti Transfer Ini?',
+      description: `File "${receipt.resiFilename}" (Pengirim: ${
+        receipt.senderName || '-'
+      }) akan dihapus permanen.`,
+      details:
+        (group?.receipts.length ?? 1) > 1
+          ? 'Bukti transfer lain pada tagihan ini tetap tersimpan aman.'
+          : isPendingGroup
+          ? 'Ini adalah satu-satunya bukti pada entri Menunggu Excel ini.'
+          : 'Ini adalah satu-satunya bukti pada tagihan ini. Status tagihan akan kembali menjadi Belum Upload.',
+      confirmLabel: 'Ya, Hapus Bukti Ini',
+      cancelLabel: 'Batal',
+      variant: 'danger',
+    });
+    if (!ok) return;
+
+    try {
+      const isLegacyPaymentId =
+        !isPendingGroup &&
+        Boolean(group?.records.some((r) => r.id === receipt.id));
+
+      if (isLegacyPaymentId && group) {
+        const ids = group.records.map((r) => r.id);
+        const fd = new FormData();
+        fd.set('id', ids[0]);
+        fd.set('ids', JSON.stringify(ids));
+        fd.set('quickResiOnly', 'true');
+        fd.set('removeResi', 'true');
+        await saveMutation.mutateAsync(fd);
+      } else {
+        await deleteUploadMutation.mutateAsync(receipt.id);
+      }
+
+      // Perbarui modal preview jika sedang terbuka
+      if (previewTarget) {
+        const remaining = previewTarget.receipts.filter(
+          (r) => r.id !== receipt.id
+        );
+        if (remaining.length === 0) {
+          setPreviewTarget(null);
+        } else {
+          const nextIdx = Math.min(
+            previewTarget.activeIndex,
+            remaining.length - 1
+          );
+          setPreviewTarget({
+            ...previewTarget,
+            receipts: remaining,
+            activeIndex: nextIdx,
+          });
+          void fetchReceiptPreviewData(remaining[nextIdx].id);
+        }
+      }
+
+      if (
+        isPendingGroup &&
+        group &&
+        group.receipts.length <= 1 &&
+        detailGroupKey === group.groupKey
+      ) {
+        setDetailGroupKey(null);
+      }
+
+      showToast('Bukti transfer berhasil dihapus.', 'success');
     } catch (err) {
       showToast(
-        err instanceof Error ? err.message : 'Gagal memuat resi.',
+        err instanceof Error ? err.message : 'Gagal menghapus bukti transfer.',
         'error'
       );
-      setPreviewTarget(null);
-    } finally {
-      setPreviewLoading(false);
     }
   };
 
@@ -1432,8 +1830,27 @@ export default function PaymentPage() {
     }
   };
 
-  const openStandaloneUploadModal = (existingUpload?: PaymentUploadRecord) => {
+  const closeStandaloneUploadModal = () => {
+    revokeQueuedReceiptUrls(standaloneQueue);
+    setStandaloneQueue([]);
+    setEditingPreUpload(null);
+    setStandaloneModalOpen(false);
+  };
+
+  const openStandaloneUploadModal = (
+    existingUpload?: PaymentUploadRecord,
+    preset?: {
+      targetDate?: string;
+      spv?: string;
+      canvasserId?: string;
+      canvasserName?: string;
+      senderName?: string;
+    }
+  ) => {
     if (!canUploadResi) return;
+    revokeQueuedReceiptUrls(standaloneQueue);
+    setStandaloneQueue([]);
+
     if (existingUpload) {
       const access = evaluateReceiptAccess(existingUpload);
       if (!access.allowed) {
@@ -1452,14 +1869,19 @@ export default function PaymentPage() {
       setStandaloneSenderName(existingUpload.senderName || '');
       setStandaloneTransferDate(existingUpload.transferDate || '');
       setStandaloneNote(existingUpload.catatan || '');
-      setStandaloneFile(null);
       setStandaloneModalOpen(true);
       return;
     }
 
     setEditingPreUpload(null);
-    setStandaloneTargetDate(filterDate || new Date().toISOString().slice(0, 10));
-    if (userRole === 'canvasser') {
+    setStandaloneTargetDate(
+      preset?.targetDate || filterDate || new Date().toISOString().slice(0, 10)
+    );
+    if (preset?.canvasserName) {
+      setStandaloneCanvasserName(preset.canvasserName);
+      setStandaloneCanvasserId(preset.canvasserId || '');
+      setStandaloneSpv(preset.spv || '');
+    } else if (userRole === 'canvasser') {
       const myName = normalizeFilterText(
         userCanvasserName || authStatus?.user?.name || ''
       );
@@ -1487,10 +1909,9 @@ export default function PaymentPage() {
       setStandaloneCanvasserName(initialCanv);
       setStandaloneCanvasserId(meta?.canvasserId ?? '');
     }
-    setStandaloneSenderName('');
+    setStandaloneSenderName(preset?.senderName || '');
     setStandaloneTransferDate('');
     setStandaloneNote('');
-    setStandaloneFile(null);
     setStandaloneModalOpen(true);
   };
 
@@ -1515,13 +1936,59 @@ export default function PaymentPage() {
     }
   };
 
-  const handleStandaloneFileSelect = (
-    e: React.ChangeEvent<HTMLInputElement>
+  const handleStandaloneAddFiles = (files: File[]) => {
+    const validFiles = files.filter((f) => validateReceiptFile(f));
+    if (validFiles.length === 0) return;
+
+    if (editingPreUpload) {
+      revokeQueuedReceiptUrls(standaloneQueue);
+      setStandaloneQueue([createQueuedReceiptFile(validFiles[0])]);
+      return;
+    }
+
+    const remainingSlots = Math.max(
+      0,
+      MAX_RECEIPTS_PER_GROUP -
+        standaloneExistingReceiptCount -
+        standaloneQueue.length
+    );
+    if (remainingSlots <= 0) {
+      showToast(
+        `Maksimal ${MAX_RECEIPTS_PER_GROUP} bukti transfer per tagihan harian.`,
+        'warning'
+      );
+      return;
+    }
+    const accepted = validFiles.slice(0, remainingSlots);
+    if (validFiles.length > remainingSlots) {
+      showToast(
+        `Hanya ${remainingSlots} file pertama yang ditambahkan (batas maks ${MAX_RECEIPTS_PER_GROUP} bukti per tagihan).`,
+        'warning'
+      );
+    }
+    setStandaloneQueue((prev) => [
+      ...prev,
+      ...accepted.map(createQueuedReceiptFile),
+    ]);
+  };
+
+  const handleStandaloneRemoveFile = (localId: string) => {
+    setStandaloneQueue((prev) => {
+      const target = prev.find((i) => i.localId === localId);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((i) => i.localId !== localId);
+    });
+  };
+
+  const handleStandaloneUpdateFile = (
+    localId: string,
+    patch: Partial<QueuedReceiptFile>
   ) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!validateReceiptFile(file)) return;
-    setStandaloneFile(file);
+    setStandaloneQueue((prev) =>
+      prev.map((item) =>
+        item.localId === localId ? { ...item, ...patch } : item
+      )
+    );
   };
 
   const handleStandaloneUploadSubmit = async (e: React.FormEvent) => {
@@ -1538,8 +2005,8 @@ export default function PaymentPage() {
       showToast('Nama Pengirim wajib diisi.', 'warning');
       return;
     }
-    if (!editingPreUpload && !standaloneFile) {
-      showToast('Pilih foto atau PDF bukti payment terlebih dahulu.', 'warning');
+    if (!editingPreUpload && standaloneQueue.length === 0) {
+      showToast('Pilih minimal 1 foto atau PDF bukti payment terlebih dahulu.', 'warning');
       return;
     }
 
@@ -1547,25 +2014,49 @@ export default function PaymentPage() {
     if (editingPreUpload) {
       formData.set('id', editingPreUpload.id);
     }
+    const effectiveTransferDate =
+      standaloneTransferDate.trim() || standaloneTargetDate.trim();
     formData.set('targetDate', standaloneTargetDate.trim());
     formData.set('spv', standaloneSpv.trim());
     formData.set('canvasserId', standaloneCanvasserId.trim());
     formData.set('canvasserName', standaloneCanvasserName.trim());
     formData.set('senderName', standaloneSenderName.trim());
-    formData.set(
-      'transferDate',
-      standaloneTransferDate.trim() || standaloneTargetDate.trim()
-    );
+    formData.set('transferDate', effectiveTransferDate);
     formData.set('catatan', standaloneNote.trim());
-    if (standaloneFile) {
-      formData.set('resi', standaloneFile);
+
+    if (editingPreUpload) {
+      if (standaloneQueue[0]) {
+        formData.set('resi', standaloneQueue[0].file);
+      }
+    } else {
+      const itemMeta = standaloneQueue.map((item) => ({
+        senderName:
+          item.useCustomMeta && item.senderName.trim()
+            ? item.senderName.trim()
+            : standaloneSenderName.trim(),
+        transferDate:
+          item.useCustomMeta && item.transferDate.trim()
+            ? item.transferDate.trim()
+            : effectiveTransferDate,
+        catatan:
+          item.useCustomMeta && item.catatan.trim()
+            ? item.catatan.trim()
+            : standaloneNote.trim(),
+      }));
+      formData.set('itemMeta', JSON.stringify(itemMeta));
+      for (const item of standaloneQueue) {
+        formData.append('resi', item.file);
+      }
     }
 
     try {
       const res = await saveUploadMutation.mutateAsync(formData);
+      const added = res.addedCount ?? (standaloneQueue.length || 1);
       if (res.matchedImmediately) {
         showToast(
-          `Bukti payment berhasil diunggah & langsung match ke ${res.matchedCount} item tagihan tanggal ${res.upload.targetDate}!`,
+          added > 1
+            ? `${added} bukti payment berhasil diunggah & langsung match ke ${res.matchedCount} item tagihan tanggal ${res.upload.targetDate}!`
+            : `Bukti payment berhasil diunggah & langsung match ke ${res.matchedCount} item tagihan tanggal ${res.upload.targetDate}!`,
           'success'
         );
       } else if (editingPreUpload) {
@@ -1573,20 +2064,15 @@ export default function PaymentPage() {
           `Upload bukti payment tanggal ${res.upload.targetDate} berhasil diperbarui (Menunggu Excel).`,
           'success'
         );
-      } else if (res.replacedExistingPending) {
-        showToast(
-          `Bukti payment Menunggu Excel tanggal ${res.upload.targetDate} berhasil diperbarui.`,
-          'success'
-        );
       } else {
         showToast(
-          `Bukti payment tanggal ${res.upload.targetDate} tersimpan (Menunggu Excel) — akan otomatis match saat data Excel di-upload!`,
+          added > 1
+            ? `${added} bukti payment tanggal ${res.upload.targetDate} tersimpan (Menunggu Excel) — otomatis match saat Excel di-upload!`
+            : `Bukti payment tanggal ${res.upload.targetDate} tersimpan (Menunggu Excel) — akan otomatis match saat data Excel di-upload!`,
           'success'
         );
       }
-      setStandaloneModalOpen(false);
-      setEditingPreUpload(null);
-      setStandaloneFile(null);
+      closeStandaloneUploadModal();
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : 'Gagal menyimpan upload payment.',
@@ -1595,13 +2081,18 @@ export default function PaymentPage() {
     }
   };
 
-  const handleDeletePreUpload = async (upload: PaymentUploadRecord) => {
+  const handleDeletePreUpload = async (
+    upload: PaymentUploadRecord,
+    group?: PaymentDateGroup
+  ) => {
     const ok = await confirm({
       title: 'Hapus Upload Bukti Payment?',
       description: `Bukti payment milik ${upload.canvasserName} untuk tanggal ${upload.targetDate} (Pengirim: ${upload.senderName}) akan dihapus.`,
       details:
-        'File bukti yang belum match dengan Excel ini akan dihapus dari database dan Object Storage.',
-      confirmLabel: 'Ya, Hapus Upload',
+        group && group.preUploads.length > 1
+          ? 'Hanya bukti ini yang dihapus; bukti lain pada tanggal & canvasser ini tetap tersimpan.'
+          : 'File bukti yang belum match dengan Excel ini akan dihapus dari database dan Object Storage.',
+      confirmLabel: 'Ya, Hapus Bukti',
       cancelLabel: 'Batal',
       variant: 'danger',
     });
@@ -1609,7 +2100,7 @@ export default function PaymentPage() {
 
     try {
       await deleteUploadMutation.mutateAsync(upload.id);
-      if (detailGroupKey === `preupload::${upload.id}`) {
+      if (group && group.preUploads.length <= 1 && detailGroupKey === group.groupKey) {
         setDetailGroupKey(null);
       }
       showToast('Upload bukti payment berhasil dihapus.', 'success');
@@ -2572,7 +3063,7 @@ export default function PaymentPage() {
                       <>
                         <button
                           type="button"
-                          onClick={() => handleOpenPreview(resiRec, group)}
+                          onClick={() => handleOpenPreview(resiRec, group, 0)}
                           className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/80 py-2.5 text-xs font-semibold text-emerald-700 active:scale-[0.99] dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
                         >
                           {isPdf ? (
@@ -2580,46 +3071,66 @@ export default function PaymentPage() {
                           ) : (
                             <Eye className="h-4 w-4" />
                           )}
-                          <span>Lihat Resi</span>
+                          <span>
+                            {group.receipts.length > 1
+                              ? `Lihat Resi (${group.receipts.length})`
+                              : 'Lihat Resi'}
+                          </span>
                         </button>
                         {canUploadGroupResi &&
                           (group.isPreUpload && group.preUpload ? (
                             <>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openStandaloneUploadModal(group.preUpload!)
-                                }
-                                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] py-2.5 text-xs font-semibold text-[var(--text-primary)] active:scale-[0.99]"
-                              >
-                                <Pencil className="h-3.5 w-3.5 text-[var(--brand-primary)]" />
-                                <span>Edit Bukti</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={deleteUploadMutation.isPending}
-                                onClick={() =>
-                                  void handleDeletePreUpload(group.preUpload!)
-                                }
-                                className="inline-flex shrink-0 items-center justify-center rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2.5 text-rose-600 active:scale-[0.99] dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-400"
-                                aria-label="Hapus upload bukti payment"
-                              >
-                                <Trash2 className="h-4 w-4" />
-                              </button>
+                              {group.receipts.length < MAX_RECEIPTS_PER_GROUP && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openStandaloneUploadModal(undefined, {
+                                      targetDate: group.date,
+                                      spv: group.spv,
+                                      canvasserId: group.canvasserId,
+                                      canvasserName: group.canvasserName,
+                                      senderName:
+                                        group.preUpload?.senderName || '',
+                                    })
+                                  }
+                                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] py-2.5 text-xs font-semibold text-[var(--text-primary)] active:scale-[0.99]"
+                                >
+                                  <Plus className="h-3.5 w-3.5 text-[var(--brand-primary)]" />
+                                  <span>Tambah Bukti</span>
+                                </button>
+                              )}
+                              {group.preUploads.length === 1 && (
+                                <button
+                                  type="button"
+                                  disabled={deleteUploadMutation.isPending}
+                                  onClick={() =>
+                                    void handleDeletePreUpload(
+                                      group.preUpload!,
+                                      group
+                                    )
+                                  }
+                                  className="inline-flex shrink-0 items-center justify-center rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2.5 text-rose-600 active:scale-[0.99] dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-400"
+                                  aria-label="Hapus upload bukti payment"
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                </button>
+                              )}
                             </>
                           ) : (
-                            <button
-                              type="button"
-                              onClick={() => openQuickResiModal(group)}
-                              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] py-2.5 text-xs font-semibold text-[var(--text-primary)] active:scale-[0.99]"
-                            >
-                              <UploadCloud className="h-4 w-4 text-[var(--brand-primary)]" />
-                              <span>
-                                {group.isPartialUpload
-                                  ? 'Lengkapi Resi'
-                                  : 'Ganti Resi'}
-                              </span>
-                            </button>
+                            group.receipts.length < MAX_RECEIPTS_PER_GROUP && (
+                              <button
+                                type="button"
+                                onClick={() => openQuickResiModal(group)}
+                                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] py-2.5 text-xs font-semibold text-[var(--text-primary)] active:scale-[0.99]"
+                              >
+                                <Plus className="h-4 w-4 text-[var(--brand-primary)]" />
+                                <span>
+                                  {group.isPartialUpload
+                                    ? 'Lengkapi Resi'
+                                    : 'Tambah Bukti'}
+                                </span>
+                              </button>
+                            )
                           ))}
                       </>
                     ) : (
@@ -2823,38 +3334,64 @@ export default function PaymentPage() {
                       >
                         {resiRec ? (
                           canViewGroupResi ? (
-                            <button
-                              type="button"
-                              onClick={() => handleOpenPreview(resiRec, group)}
-                              className={cn(
-                                'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition',
-                                group.isPreUpload
-                                  ? 'border-sky-200 bg-sky-50/80 text-sky-700 hover:border-sky-400 hover:bg-sky-100/70 dark:border-sky-900 dark:bg-sky-950/40 dark:text-sky-300'
-                                  : 'border-emerald-200 bg-emerald-50/70 text-emerald-700 hover:border-emerald-400 hover:bg-emerald-100/70 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300'
-                              )}
-                              title={
-                                group.senderName || group.transferDate
-                                  ? `Pengirim: ${group.senderName || '-'}${
-                                      group.transferDate
-                                        ? ` • Tgl TF: ${group.transferDate}`
-                                        : ''
-                                    }`
-                                  : 'Lihat Bukti Resi'
-                              }
-                            >
-                              {isPdf ? (
-                                <FileText className="h-3.5 w-3.5" />
-                              ) : (
-                                <ImageIcon className="h-3.5 w-3.5" />
-                              )}
-                              <span>
-                                {group.isPreUpload
-                                  ? 'Lihat Resi'
-                                  : group.isPartialUpload
-                                  ? `Lihat Resi (${group.uploadedRecordCount}/${group.productCount})`
-                                  : 'Lihat Resi'}
-                              </span>
-                            </button>
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenPreview(resiRec, group, 0)}
+                                className={cn(
+                                  'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition',
+                                  group.isPreUpload
+                                    ? 'border-sky-200 bg-sky-50/80 text-sky-700 hover:border-sky-400 hover:bg-sky-100/70 dark:border-sky-900 dark:bg-sky-950/40 dark:text-sky-300'
+                                    : 'border-emerald-200 bg-emerald-50/70 text-emerald-700 hover:border-emerald-400 hover:bg-emerald-100/70 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                )}
+                                title={
+                                  group.senderName || group.transferDate
+                                    ? `${group.receipts.length} Bukti • Pengirim: ${
+                                        group.senderName || '-'
+                                      }${
+                                        group.transferDate
+                                          ? ` • Tgl TF: ${group.transferDate}`
+                                          : ''
+                                      }`
+                                    : 'Lihat Bukti Resi'
+                                }
+                              >
+                                {isPdf ? (
+                                  <FileText className="h-3.5 w-3.5" />
+                                ) : (
+                                  <ImageIcon className="h-3.5 w-3.5" />
+                                )}
+                                <span>
+                                  {group.receipts.length > 1
+                                    ? `Lihat (${group.receipts.length} Bukti)`
+                                    : group.isPartialUpload
+                                    ? `Lihat Resi (${group.uploadedRecordCount}/${group.productCount})`
+                                    : 'Lihat Resi'}
+                                </span>
+                              </button>
+                              {canUploadGroupResi &&
+                                group.receipts.length < MAX_RECEIPTS_PER_GROUP && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      group.isPreUpload
+                                        ? openStandaloneUploadModal(undefined, {
+                                            targetDate: group.date,
+                                            spv: group.spv,
+                                            canvasserId: group.canvasserId,
+                                            canvasserName: group.canvasserName,
+                                            senderName:
+                                              group.preUpload?.senderName || '',
+                                          })
+                                        : openQuickResiModal(group)
+                                    }
+                                    title="Tambah bukti transfer lagi untuk tanggal ini"
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-page)] text-[var(--brand-primary)] transition hover:border-[var(--brand-primary)] hover:bg-[var(--brand-primary)]/10"
+                                  >
+                                    <Plus className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                            </div>
                           ) : (
                             <span
                               title={groupReceiptAccess.reason}
@@ -2914,35 +3451,67 @@ export default function PaymentPage() {
                                           },
                                         ]
                                       : []),
-                                    ...(canUploadGroupResi
-                                      ? [
-                                          {
-                                            id: 'edit-upload',
-                                            label: 'Edit / Ganti Bukti',
-                                            icon: (
-                                              <Pencil className="h-3.5 w-3.5" />
-                                            ),
-                                            variant: 'primary' as const,
-                                            onClick: () =>
-                                              openStandaloneUploadModal(
-                                                group.preUpload!
-                                              ),
-                                          },
-                                          {
-                                            id: 'delete-upload',
-                                            label: 'Hapus Upload',
-                                            icon: (
-                                              <Trash2 className="h-3.5 w-3.5" />
-                                            ),
-                                            variant: 'danger' as const,
-                                            dividerBefore: true,
-                                            onClick: () =>
-                                              void handleDeletePreUpload(
-                                                group.preUpload!
-                                              ),
-                                          },
-                                        ]
-                                      : []),
+                                      ...(canUploadGroupResi
+                                        ? [
+                                            ...(group.receipts.length <
+                                            MAX_RECEIPTS_PER_GROUP
+                                              ? [
+                                                  {
+                                                    id: 'add-more-upload',
+                                                    label: 'Tambah Bukti Lagi',
+                                                    icon: (
+                                                      <Plus className="h-3.5 w-3.5" />
+                                                    ),
+                                                    variant: 'primary' as const,
+                                                    onClick: () =>
+                                                      openStandaloneUploadModal(
+                                                        undefined,
+                                                        {
+                                                          targetDate: group.date,
+                                                          spv: group.spv,
+                                                          canvasserId:
+                                                            group.canvasserId,
+                                                          canvasserName:
+                                                            group.canvasserName,
+                                                          senderName:
+                                                            group.preUpload
+                                                              ?.senderName || '',
+                                                        }
+                                                      ),
+                                                  },
+                                                ]
+                                              : []),
+                                            ...(group.preUploads.length === 1
+                                              ? [
+                                                  {
+                                                    id: 'edit-upload',
+                                                    label: 'Edit / Ganti Bukti',
+                                                    icon: (
+                                                      <Pencil className="h-3.5 w-3.5" />
+                                                    ),
+                                                    onClick: () =>
+                                                      openStandaloneUploadModal(
+                                                        group.preUpload!
+                                                      ),
+                                                  },
+                                                  {
+                                                    id: 'delete-upload',
+                                                    label: 'Hapus Upload',
+                                                    icon: (
+                                                      <Trash2 className="h-3.5 w-3.5" />
+                                                    ),
+                                                    variant: 'danger' as const,
+                                                    dividerBefore: true,
+                                                    onClick: () =>
+                                                      void handleDeletePreUpload(
+                                                        group.preUpload!,
+                                                        group
+                                                      ),
+                                                  },
+                                                ]
+                                              : []),
+                                          ]
+                                        : []),
                                   ]
                                 : [
                                     {
@@ -2958,7 +3527,10 @@ export default function PaymentPage() {
                                       ? [
                                           {
                                             id: 'view-resi',
-                                            label: 'Lihat Bukti Resi',
+                                            label:
+                                              group.receipts.length > 1
+                                                ? `Lihat Bukti (${group.receipts.length})`
+                                                : 'Lihat Bukti Resi',
                                             icon: isPdf ? (
                                               <FileText className="h-3.5 w-3.5" />
                                             ) : (
@@ -2966,20 +3538,28 @@ export default function PaymentPage() {
                                             ),
                                             variant: 'primary' as const,
                                             onClick: () =>
-                                              handleOpenPreview(resiRec, group),
+                                              handleOpenPreview(
+                                                resiRec,
+                                                group,
+                                                0
+                                              ),
                                           },
                                         ]
                                       : []),
-                                    ...(canUploadGroupResi
+                                    ...(canUploadGroupResi &&
+                                    group.receipts.length <
+                                      MAX_RECEIPTS_PER_GROUP
                                       ? [
                                           {
-                                            id: 'upload-or-replace',
+                                            id: 'upload-or-add',
                                             label: resiRec
                                               ? group.isPartialUpload
                                                 ? 'Lengkapi Resi'
-                                                : 'Ganti Resi'
+                                                : 'Tambah Bukti Resi'
                                               : 'Upload Bukti Resi',
-                                            icon: (
+                                            icon: resiRec ? (
+                                              <Plus className="h-3.5 w-3.5" />
+                                            ) : (
                                               <UploadCloud className="h-3.5 w-3.5" />
                                             ),
                                             variant: 'primary' as const,
@@ -3055,6 +3635,7 @@ export default function PaymentPage() {
           detailGroup && (
             <div className="flex flex-wrap items-center justify-between gap-2">
               {detailGroup.isPreUpload &&
+              detailGroup.preUploads.length === 1 &&
               detailGroup.preUpload &&
               canUploadResi &&
               canAccessReceipt(detailGroup) ? (
@@ -3062,7 +3643,10 @@ export default function PaymentPage() {
                   type="button"
                   disabled={deleteUploadMutation.isPending}
                   onClick={() =>
-                    void handleDeletePreUpload(detailGroup.preUpload!)
+                    void handleDeletePreUpload(
+                      detailGroup.preUpload!,
+                      detailGroup
+                    )
                   }
                   className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50/70 px-3.5 py-2 text-xs font-semibold text-rose-600 transition hover:bg-rose-600 hover:text-white dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-400"
                 >
@@ -3163,56 +3747,116 @@ export default function PaymentPage() {
                   </div>
                 </div>
 
-                {/* Panel Aksi Resi */}
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-color)] bg-[var(--bg-page)] p-3.5">
-                  <div className="min-w-0 space-y-1">
-                    <p className="truncate font-mono text-xs font-semibold text-[var(--text-primary)]">
-                      {detailGroup.preUpload.resiFilename}
-                    </p>
-                    <p className="text-[11px] text-[var(--text-muted)]">
-                      Kode: {detailGroup.preUpload.kode} •{' '}
-                      {formatFileSize(detailGroup.preUpload.resiSize)}
-                    </p>
-                    {detailGroup.preUpload.catatan && (
-                      <p className="text-[11px] text-[var(--text-secondary)]">
-                        Catatan: {detailGroup.preUpload.catatan}
+                {/* Daftar Multi-Bukti Pre-Upload */}
+                <div className="space-y-2.5 rounded-2xl border border-[var(--border-color)] bg-[var(--bg-page)] p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-semibold text-[var(--text-primary)]">
+                        Daftar Bukti Transfer ({detailGroup.preUploads.length}/
+                        {MAX_RECEIPTS_PER_GROUP})
                       </p>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {detailGroup.primaryResiRecord &&
-                      (canAccessReceipt(detailGroup) ? (
+                      <p className="text-[11px] text-[var(--text-muted)]">
+                        Seluruh bukti di bawah akan otomatis match saat Excel tanggal{' '}
+                        <span className="font-mono">{detailGroup.date}</span>{' '}
+                        di-upload.
+                      </p>
+                    </div>
+                    {canUploadResi &&
+                      canAccessReceipt(detailGroup) &&
+                      detailGroup.preUploads.length < MAX_RECEIPTS_PER_GROUP && (
                         <button
                           type="button"
                           onClick={() =>
-                            handleOpenPreview(
-                              detailGroup.primaryResiRecord!,
-                              detailGroup
-                            )
+                            openStandaloneUploadModal(undefined, {
+                              targetDate: detailGroup.date,
+                              spv: detailGroup.spv,
+                              canvasserId: detailGroup.canvasserId,
+                              canvasserName: detailGroup.canvasserName,
+                              senderName:
+                                detailGroup.preUpload?.senderName || '',
+                            })
                           }
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs font-semibold text-emerald-700 transition hover:border-emerald-400 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[var(--brand-primary-dark)]"
                         >
-                          <Eye className="h-3.5 w-3.5" />
-                          <span>Lihat Bukti Resi</span>
+                          <Plus className="h-3.5 w-3.5" />
+                          <span>Tambah Bukti</span>
                         </button>
-                      ) : (
-                        <span className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-medium text-[var(--text-muted)]">
-                          <Lock className="h-3.5 w-3.5" />
-                          <span>Resi Terbatas</span>
-                        </span>
-                      ))}
-                    {canUploadResi && canAccessReceipt(detailGroup) && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          openStandaloneUploadModal(detailGroup.preUpload!)
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[var(--brand-primary-dark)]"
+                      )}
+                  </div>
+
+                  <div className="space-y-2">
+                    {detailGroup.preUploads.map((upl, idx) => (
+                      <div
+                        key={upl.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-3"
                       >
-                        <Pencil className="h-3.5 w-3.5" />
-                        <span>Edit / Ganti Bukti</span>
-                      </button>
-                    )}
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-center gap-1.5">
+                            <span className="inline-flex shrink-0 rounded-md bg-sky-100 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:bg-sky-900/50 dark:text-sky-300">
+                              Bukti #{idx + 1}
+                            </span>
+                            <p className="truncate font-mono text-xs font-semibold text-[var(--text-primary)]">
+                              {upl.resiFilename}
+                            </p>
+                          </div>
+                          <p className="text-[11px] text-[var(--text-secondary)]">
+                            Pengirim: <strong>{upl.senderName || '-'}</strong> •
+                            Tgl TF:{' '}
+                            <strong className="font-mono">
+                              {upl.transferDate || '-'}
+                            </strong>{' '}
+                            • {formatFileSize(upl.resiSize)}
+                          </p>
+                          {upl.catatan && (
+                            <p className="text-[11px] text-[var(--text-muted)]">
+                              Catatan: {upl.catatan}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {detailGroup.primaryResiRecord &&
+                            canAccessReceipt(detailGroup) && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleOpenPreview(
+                                    detailGroup.primaryResiRecord!,
+                                    detailGroup,
+                                    idx
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50/80 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-700 hover:border-emerald-400 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
+                              >
+                                <Eye className="h-3.5 w-3.5" />
+                                <span>Lihat</span>
+                              </button>
+                            )}
+                          {canUploadResi && canAccessReceipt(detailGroup) && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openStandaloneUploadModal(upl)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-page)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-secondary)] hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)]"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                <span>Edit</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={deleteUploadMutation.isPending}
+                                onClick={() =>
+                                  void handleDeletePreUpload(upl, detailGroup)
+                                }
+                                className="inline-flex items-center justify-center rounded-lg border border-rose-200 bg-rose-50/70 p-1.5 text-rose-600 hover:bg-rose-600 hover:text-white dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-400"
+                                title="Hapus bukti ini"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </div>
               </>
@@ -3252,103 +3896,172 @@ export default function PaymentPage() {
               </div>
             </div>
 
-            {/* Panel Status Bukti Resi Gabungan */}
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-color)] bg-[var(--bg-page)] p-3.5">
-              <div className="min-w-0 space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-semibold text-[var(--text-primary)]">
-                    Status Bukti Resi:
-                  </span>
-                  <span
-                    className={cn(
-                      'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-semibold',
-                      (
-                        STATUS_META[detailGroup.status] ??
-                        STATUS_META.belum_upload
-                      ).badgeCls
-                    )}
-                  >
-                    {detailGroup.isPartialUpload
-                      ? `Sebagian (${detailGroup.uploadedRecordCount}/${detailGroup.productCount} produk)`
-                      : (
+            {/* Panel Status Bukti Resi Gabungan (Multi-Bukti) */}
+            <div className="space-y-3 rounded-2xl border border-[var(--border-color)] bg-[var(--bg-page)] p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-semibold text-[var(--text-primary)]">
+                      Status Bukti Resi:
+                    </span>
+                    <span
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-semibold',
+                        (
                           STATUS_META[detailGroup.status] ??
                           STATUS_META.belum_upload
-                        ).label}
-                  </span>
-                </div>
-                {(detailGroup.senderName || detailGroup.transferDate) && (
-                  <p className="text-[11px] text-[var(--text-secondary)]">
-                    Pengirim:{' '}
-                    <strong className="text-[var(--text-primary)]">
-                      {detailGroup.senderName || '-'}
-                    </strong>
-                    {detailGroup.transferDate && (
-                      <>
-                        {' '}
-                        • Tgl Transfer:{' '}
-                        <strong className="font-mono text-[var(--text-primary)]">
-                          {detailGroup.transferDate}
-                        </strong>
-                      </>
+                        ).badgeCls
+                      )}
+                    >
+                      {detailGroup.isPartialUpload
+                        ? `Sebagian (${detailGroup.uploadedRecordCount}/${detailGroup.productCount} produk)`
+                        : (
+                            STATUS_META[detailGroup.status] ??
+                            STATUS_META.belum_upload
+                          ).label}
+                    </span>
+                    {detailGroup.receipts.length > 0 && (
+                      <span className="inline-flex items-center rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                        {detailGroup.receipts.length}/{MAX_RECEIPTS_PER_GROUP}{' '}
+                        Bukti
+                      </span>
                     )}
-                  </p>
-                )}
-                {detailGroup.catatan && (
-                  <p className="text-[11px] text-[var(--text-muted)]">
-                    Catatan: {detailGroup.catatan}
-                  </p>
-                )}
+                  </div>
+                  {(detailGroup.senderName || detailGroup.transferDate) && (
+                    <p className="text-[11px] text-[var(--text-secondary)]">
+                      Pengirim:{' '}
+                      <strong className="text-[var(--text-primary)]">
+                        {detailGroup.senderName || '-'}
+                      </strong>
+                      {detailGroup.transferDate && (
+                        <>
+                          {' '}
+                          • Tgl Transfer:{' '}
+                          <strong className="font-mono text-[var(--text-primary)]">
+                            {detailGroup.transferDate}
+                          </strong>
+                        </>
+                      )}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {detailGroup.primaryResiRecord &&
+                    !canAccessReceipt(detailGroup) && (
+                      <span
+                        title={evaluateReceiptAccess(detailGroup).reason}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-medium text-[var(--text-muted)]"
+                      >
+                        <Lock className="h-3.5 w-3.5" />
+                        <span>
+                          {isGuest
+                            ? 'Resi Terkunci (Login Akun)'
+                            : 'Resi Terbatas (Milik Tim Lain)'}
+                        </span>
+                      </span>
+                    )}
+                  {canUploadResi &&
+                    canAccessReceipt(detailGroup) &&
+                    detailGroup.receipts.length < MAX_RECEIPTS_PER_GROUP && (
+                      <button
+                        type="button"
+                        onClick={() => openQuickResiModal(detailGroup)}
+                        className={cn(
+                          'inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition',
+                          detailGroup.receipts.length > 0
+                            ? 'border border-[var(--brand-primary)]/40 bg-[var(--brand-primary)]/10 text-[var(--brand-primary)] hover:bg-[var(--brand-primary)] hover:text-white'
+                            : 'bg-[var(--brand-primary)] text-white hover:bg-[var(--brand-primary-dark)]'
+                        )}
+                      >
+                        {detailGroup.receipts.length > 0 ? (
+                          <Plus className="h-3.5 w-3.5" />
+                        ) : (
+                          <UploadCloud className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {detailGroup.receipts.length > 0
+                            ? 'Tambah Bukti Transfer'
+                            : 'Upload Resi Tanggal Ini'}
+                        </span>
+                      </button>
+                    )}
+                </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                {detailGroup.primaryResiRecord &&
-                  (canAccessReceipt(detailGroup) ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleOpenPreview(
-                          detailGroup.primaryResiRecord!,
-                          detailGroup
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs font-semibold text-emerald-700 transition hover:border-emerald-400 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
+              {/* Daftar seluruh bukti transfer pada tanggal ini */}
+              {detailGroup.receipts.length > 0 && canAccessReceipt(detailGroup) && (
+                <div className="space-y-2 border-t border-[var(--border-color)] pt-3">
+                  {detailGroup.receipts.map((rc, idx) => (
+                    <div
+                      key={rc.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2.5"
                     >
-                      <Eye className="h-3.5 w-3.5" />
-                      <span>Lihat Resi</span>
-                    </button>
-                  ) : (
-                    <span
-                      title={evaluateReceiptAccess(detailGroup).reason}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-2 text-xs font-medium text-[var(--text-muted)]"
-                    >
-                      <Lock className="h-3.5 w-3.5" />
-                      <span>
-                        {isGuest
-                          ? 'Resi Terkunci (Login Akun)'
-                          : 'Resi Terbatas (Milik Tim Lain)'}
-                      </span>
-                    </span>
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center gap-1.5">
+                          <span className="inline-flex shrink-0 rounded-md bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300">
+                            Bukti #{idx + 1}
+                          </span>
+                          <p className="truncate font-mono text-xs font-semibold text-[var(--text-primary)]">
+                            {rc.resiFilename}
+                          </p>
+                        </div>
+                        <p className="text-[11px] text-[var(--text-secondary)]">
+                          Pengirim: <strong>{rc.senderName || '-'}</strong>
+                          {rc.transferDate && (
+                            <>
+                              {' '}
+                              • Tgl TF:{' '}
+                              <strong className="font-mono">
+                                {rc.transferDate}
+                              </strong>
+                            </>
+                          )}{' '}
+                          • {formatFileSize(rc.resiSize)}
+                        </p>
+                        {rc.catatan && (
+                          <p className="text-[11px] text-[var(--text-muted)]">
+                            Catatan: {rc.catatan}
+                          </p>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleOpenPreview(
+                              detailGroup.primaryResiRecord ||
+                                detailGroup.records[0],
+                              detailGroup,
+                              idx
+                            )
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50/80 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-700 hover:border-emerald-400 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
+                        >
+                          <Eye className="h-3.5 w-3.5" />
+                          <span>Lihat</span>
+                        </button>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            disabled={
+                              deleteUploadMutation.isPending ||
+                              saveMutation.isPending
+                            }
+                            onClick={() =>
+                              void handleDeleteSingleReceipt(rc, detailGroup)
+                            }
+                            className="inline-flex items-center justify-center rounded-lg border border-rose-200 bg-rose-50/70 p-1.5 text-rose-600 transition hover:bg-rose-600 hover:text-white dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-400"
+                            title="Hapus bukti ini (Admin)"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
                   ))}
-                {canUploadResi && canAccessReceipt(detailGroup) && (
-                  <button
-                    type="button"
-                    onClick={() => openQuickResiModal(detailGroup)}
-                    className={cn(
-                      'inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition',
-                      detailGroup.status === 'sudah_upload'
-                        ? 'border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--brand-primary)]'
-                        : 'bg-[var(--brand-primary)] text-white hover:bg-[var(--brand-primary-dark)]'
-                    )}
-                  >
-                    <UploadCloud className="h-3.5 w-3.5" />
-                    <span>
-                      {detailGroup.status === 'sudah_upload'
-                        ? 'Ganti Resi Tanggal Ini'
-                        : 'Upload Resi Tanggal Ini'}
-                    </span>
-                  </button>
-                )}
-              </div>
+                </div>
+              )}
             </div>
 
             {/* Rincian Produk di Tanggal Tersebut */}
@@ -3502,27 +4215,19 @@ export default function PaymentPage() {
       {canUploadResi && (
         <Modal
           open={standaloneModalOpen}
-          onClose={() => {
-            setStandaloneModalOpen(false);
-            setEditingPreUpload(null);
-            setStandaloneFile(null);
-          }}
+          onClose={closeStandaloneUploadModal}
           title={
             editingPreUpload
               ? 'Edit Upload Bukti Payment'
               : 'Upload Bukti Payment'
           }
-          subtitle="Tersimpan meski data Excel belum di-upload — otomatis match saat Excel tanggal tersebut masuk"
+          subtitle="Mendukung banyak bukti transfer untuk 1 tagihan — otomatis match saat data Excel masuk"
           size="md"
           footer={
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  setStandaloneModalOpen(false);
-                  setEditingPreUpload(null);
-                  setStandaloneFile(null);
-                }}
+                onClick={closeStandaloneUploadModal}
                 className="rounded-xl border border-[var(--border-color)] px-4 py-2 text-xs font-semibold text-[var(--text-secondary)]"
               >
                 Batal
@@ -3534,7 +4239,7 @@ export default function PaymentPage() {
                   !standaloneTargetDate.trim() ||
                   !standaloneCanvasserName.trim() ||
                   !standaloneSenderName.trim() ||
-                  (!editingPreUpload && !standaloneFile) ||
+                  (!editingPreUpload && standaloneQueue.length === 0) ||
                   saveUploadMutation.isPending
                 }
                 className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[var(--brand-primary-dark)] disabled:cursor-not-allowed disabled:opacity-50"
@@ -3546,7 +4251,11 @@ export default function PaymentPage() {
                     : editingPreUpload
                     ? 'Simpan Perubahan'
                     : standaloneLiveExcelMatch
-                    ? 'Upload & Match Sekarang'
+                    ? standaloneQueue.length > 1
+                      ? `Upload ${standaloneQueue.length} Bukti & Match`
+                      : 'Upload & Match Sekarang'
+                    : standaloneQueue.length > 1
+                    ? `Simpan ${standaloneQueue.length} Bukti Payment`
                     : 'Simpan Bukti Payment'}
                 </span>
               </button>
@@ -3626,37 +4335,53 @@ export default function PaymentPage() {
 
             {/* Live Status Preview: Sudah ada di Excel atau Menunggu Excel */}
             {standaloneTargetDate.trim() && standaloneCanvasserName.trim() && (
-              standaloneLiveExcelMatch ? (
-                <div className="flex items-start gap-2 rounded-xl border border-emerald-200/80 bg-emerald-50/70 px-3 py-2 text-[11px] text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-emerald-300">
-                  <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <span>
-                    Data Excel untuk{' '}
-                    <strong>{standaloneCanvasserName.trim()}</strong> tanggal{' '}
-                    <strong className="font-mono">
-                      {standaloneTargetDate}
-                    </strong>{' '}
-                    sudah tersedia ({standaloneLiveExcelMatch.count} produk •{' '}
-                    <strong>
-                      {formatRupiah(standaloneLiveExcelMatch.totalNominal)}
-                    </strong>
-                    ). Bukti akan <strong>langsung match</strong> saat disimpan!
-                  </span>
-                </div>
-              ) : (
-                <div className="flex items-start gap-2 rounded-xl border border-sky-200/80 bg-sky-50/70 px-3 py-2 text-[11px] text-sky-800 dark:border-sky-900/60 dark:bg-sky-950/35 dark:text-sky-300">
-                  <Hourglass className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <span>
-                    Data Excel untuk{' '}
-                    <strong>{standaloneCanvasserName.trim()}</strong> tanggal{' '}
-                    <strong className="font-mono">
-                      {standaloneTargetDate}
-                    </strong>{' '}
-                    belum di-upload. Bukti tetap tersimpan (
-                    <strong>Menunggu Excel</strong>) dan akan{' '}
-                    <strong>otomatis match</strong> begitu Excel di-upload.
-                  </span>
-                </div>
-              )
+              <div className="space-y-2">
+                {standaloneLiveExcelMatch ? (
+                  <div className="flex items-start gap-2 rounded-xl border border-emerald-200/80 bg-emerald-50/70 px-3 py-2 text-[11px] text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-emerald-300">
+                    <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      Data Excel untuk{' '}
+                      <strong>{standaloneCanvasserName.trim()}</strong> tanggal{' '}
+                      <strong className="font-mono">
+                        {standaloneTargetDate}
+                      </strong>{' '}
+                      sudah tersedia ({standaloneLiveExcelMatch.count} produk •{' '}
+                      <strong>
+                        {formatRupiah(standaloneLiveExcelMatch.totalNominal)}
+                      </strong>
+                      ). Bukti akan <strong>langsung match</strong> saat disimpan!
+                    </span>
+                  </div>
+                ) : (
+                  <div className="flex items-start gap-2 rounded-xl border border-sky-200/80 bg-sky-50/70 px-3 py-2 text-[11px] text-sky-800 dark:border-sky-900/60 dark:bg-sky-950/35 dark:text-sky-300">
+                    <Hourglass className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      Data Excel untuk{' '}
+                      <strong>{standaloneCanvasserName.trim()}</strong> tanggal{' '}
+                      <strong className="font-mono">
+                        {standaloneTargetDate}
+                      </strong>{' '}
+                      belum di-upload. Bukti tetap tersimpan (
+                      <strong>Menunggu Excel</strong>) dan akan{' '}
+                      <strong>otomatis match</strong> begitu Excel di-upload.
+                    </span>
+                  </div>
+                )}
+
+                {!editingPreUpload && standaloneExistingReceiptCount > 0 && (
+                  <div className="flex items-center justify-between rounded-xl border border-indigo-200/80 bg-indigo-50/70 px-3 py-2 text-[11px] text-indigo-800 dark:border-indigo-900/60 dark:bg-indigo-950/35 dark:text-indigo-200">
+                    <span>
+                      Sudah ada{' '}
+                      <strong>{standaloneExistingReceiptCount} bukti</strong>{' '}
+                      tersimpan untuk tanggal &amp; canvasser ini — file baru akan{' '}
+                      <strong>ditambahkan</strong> tanpa menimpa bukti lama.
+                    </span>
+                    <span className="ml-2 shrink-0 font-mono font-bold">
+                      Sisa {Math.max(0, MAX_RECEIPTS_PER_GROUP - standaloneExistingReceiptCount)}/{MAX_RECEIPTS_PER_GROUP}
+                    </span>
+                  </div>
+                )}
+              </div>
             )}
 
             {/* Baris 2: Nama Pengirim & Tanggal Transfer (Opsional) */}
@@ -3710,124 +4435,41 @@ export default function PaymentPage() {
                       senderName: standaloneSenderName,
                       transferDate:
                         standaloneTransferDate.trim() || standaloneTargetDate,
-                      file: standaloneFile,
+                      file: standaloneQueue[0]?.file ?? null,
                     })}
                   </code>
                 </div>
               )}
 
-            {/* Upload Foto / PDF Bukti Payment */}
+            {/* Upload Foto / PDF Bukti Payment (Multi-file) */}
             <div>
               <label className="mb-1.5 block text-xs font-semibold text-[var(--text-primary)]">
                 Foto / PDF Bukti Payment{' '}
                 {!editingPreUpload && <span className="text-rose-500">*</span>}
               </label>
 
-              {/* Mobile: 2 tombol besar Kamera atau Galeri/PDF */}
-              <div className="grid grid-cols-2 gap-3 sm:hidden">
-                <label className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-[var(--brand-primary)]/50 bg-[var(--brand-primary)]/5 px-3 py-5 text-center active:scale-[0.98]">
-                  <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--brand-primary)] text-white shadow-xs">
-                    <Camera className="h-5 w-5" />
-                  </div>
-                  <div>
-                    <p className="text-xs font-bold text-[var(--text-primary)]">
-                      Foto Kamera
-                    </p>
-                    <p className="mt-0.5 text-[10px] text-[var(--text-muted)]">
-                      Langsung jepret struk
-                    </p>
-                  </div>
-                  <input
-                    type="file"
-                    accept="image/jpeg,image/png,image/webp"
-                    capture="environment"
-                    onChange={handleStandaloneFileSelect}
-                    className="hidden"
-                  />
-                </label>
-
-                <label className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-5 text-center active:scale-[0.98]">
-                  <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
-                    <ImageIcon className="h-5 w-5" />
-                  </div>
-                  <div>
-                    <p className="text-xs font-bold text-[var(--text-primary)]">
-                      Galeri / PDF
-                    </p>
-                    <p className="mt-0.5 text-[10px] text-[var(--text-muted)]">
-                      Screenshot / file WA
-                    </p>
-                  </div>
-                  <input
-                    type="file"
-                    accept="image/jpeg,image/png,image/webp,application/pdf"
-                    onChange={handleStandaloneFileSelect}
-                    className="hidden"
-                  />
-                </label>
-              </div>
-
-              {/* Desktop: dropzone */}
-              <label className="hidden cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[var(--border-color)] bg-[var(--bg-page)] p-6 text-center transition hover:border-[var(--brand-primary)] sm:flex">
-                <UploadCloud className="mb-2 h-8 w-8 text-[var(--brand-primary)]" />
-                <span className="text-xs font-semibold text-[var(--text-primary)]">
-                  {standaloneFile
-                    ? `${standaloneFile.name} (${formatFileSize(standaloneFile.size)})`
-                    : editingPreUpload
+              <PaymentReceiptQueue
+                items={standaloneQueue}
+                existingCount={
+                  editingPreUpload ? 0 : standaloneExistingReceiptCount
+                }
+                maxTotal={MAX_RECEIPTS_PER_GROUP}
+                singleOnly={Boolean(editingPreUpload)}
+                defaultSenderName={standaloneSenderName}
+                defaultTransferDate={
+                  standaloneTransferDate.trim() || standaloneTargetDate.trim()
+                }
+                emptyDesktopLabel={
+                  editingPreUpload
                     ? 'Klik untuk ganti foto / PDF (opsional)'
-                    : 'Klik untuk pilih foto / PDF bukti payment'}
-                </span>
-                <span className="mt-1 text-[11px] text-[var(--text-muted)]">
-                  JPG, PNG, WebP, atau PDF (maks 10 MB) — disimpan ke cloudra.id
-                  S3
-                </span>
-                <input
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp,application/pdf"
-                  onChange={handleStandaloneFileSelect}
-                  className="hidden"
-                />
-              </label>
+                    : 'Klik untuk pilih 1 atau beberapa foto / PDF bukti transfer'
+                }
+                onAddFiles={handleStandaloneAddFiles}
+                onRemoveItem={handleStandaloneRemoveFile}
+                onUpdateItem={handleStandaloneUpdateFile}
+              />
 
-              {standaloneFile && (
-                <div className="mt-2 overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-page)]">
-                  {standaloneFilePreview && (
-                    <div className="flex justify-center border-b border-[var(--border-color)] bg-slate-950/5 p-2 dark:bg-slate-950/40">
-                      <img
-                        src={standaloneFilePreview}
-                        alt="Preview bukti payment"
-                        className="max-h-48 rounded-xl object-contain"
-                      />
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between p-3">
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      {!standaloneFilePreview && (
-                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-rose-50 text-rose-600 dark:bg-rose-950/60">
-                          <FileText className="h-5 w-5" />
-                        </div>
-                      )}
-                      <div className="min-w-0">
-                        <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                          {standaloneFile.name}
-                        </p>
-                        <p className="text-[11px] text-emerald-600 dark:text-emerald-400">
-                          {formatFileSize(standaloneFile.size)} • Siap diunggah
-                        </p>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setStandaloneFile(null)}
-                      className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-50 hover:text-rose-600"
-                    >
-                      <X className="h-4 w-4" />
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {!standaloneFile && editingPreUpload && (
+              {standaloneQueue.length === 0 && editingPreUpload && (
                 <div className="mt-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-2 text-xs text-[var(--text-secondary)]">
                   File tersimpan:{' '}
                   <strong className="font-mono text-[var(--text-primary)]">
@@ -3856,15 +4498,16 @@ export default function PaymentPage() {
         </Modal>
       )}
 
-      {/* Modal Quick Upload Resi (1 resi untuk seluruh produk di tanggal tsb) */}
+      {/* Modal Quick Upload Resi (Multi-Resi untuk seluruh produk di tanggal tsb) */}
       {canUploadResi && (
       <Modal
         open={Boolean(quickResiGroup)}
-        onClose={() => {
-          setQuickResiGroup(null);
-          setQuickResiFile(null);
-        }}
-        title="Upload Bukti Resi Payment"
+        onClose={closeQuickResiModal}
+        title={
+          quickResiGroup && quickResiGroup.receipts.length > 0
+            ? 'Tambah Bukti Resi Payment'
+            : 'Upload Bukti Resi Payment'
+        }
         subtitle={
           quickResiGroup
             ? `${quickResiGroup.canvasserName} • Tgl ${quickResiGroup.date} • ${
@@ -3879,10 +4522,7 @@ export default function PaymentPage() {
           <div className="flex items-center justify-end gap-2">
             <button
               type="button"
-              onClick={() => {
-                setQuickResiGroup(null);
-                setQuickResiFile(null);
-              }}
+              onClick={closeQuickResiModal}
               className="rounded-xl border border-[var(--border-color)] px-4 py-2 text-xs font-semibold text-[var(--text-secondary)]"
             >
               Batal
@@ -3891,7 +4531,7 @@ export default function PaymentPage() {
               type="submit"
               form="quick-resi-form"
               disabled={
-                !quickResiFile ||
+                quickResiQueue.length === 0 ||
                 !quickSenderName.trim() ||
                 !quickTransferDate.trim() ||
                 saveMutation.isPending
@@ -3902,6 +4542,12 @@ export default function PaymentPage() {
               <span>
                 {saveMutation.isPending
                   ? 'Mengunggah...'
+                  : quickResiGroup && quickResiGroup.receipts.length > 0
+                  ? quickResiQueue.length > 1
+                    ? `Tambah ${quickResiQueue.length} Bukti Transfer`
+                    : 'Tambah Bukti Transfer'
+                  : quickResiQueue.length > 1
+                  ? `Upload ${quickResiQueue.length} Bukti Resi`
                   : 'Upload & Tandai Sudah Upload'}
               </span>
             </button>
@@ -3913,9 +4559,29 @@ export default function PaymentPage() {
           onSubmit={handleQuickResiSubmit}
           className="space-y-4"
         >
+          {quickResiGroup && quickResiGroup.receipts.length > 0 && (
+            <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/70 px-3 py-2.5 text-[11px] text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-emerald-200">
+              <p className="font-semibold">
+                Sudah ada {quickResiGroup.receipts.length} bukti transfer tersimpan (sisa slot{' '}
+                {Math.max(0, MAX_RECEIPTS_PER_GROUP - quickResiGroup.receipts.length)}/{MAX_RECEIPTS_PER_GROUP}):
+              </p>
+              <ul className="mt-1 space-y-0.5 text-[10px]">
+                {quickResiGroup.receipts.map((rc, idx) => (
+                  <li key={rc.id} className="truncate">
+                    #{idx + 1} <strong>{rc.senderName || '-'}</strong> •{' '}
+                    <span className="font-mono">{rc.resiFilename}</span>
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-1 text-[10px] opacity-90">
+                Bukti baru yang Anda unggah akan <strong>ditambahkan</strong> tanpa menghapus bukti di atas.
+              </p>
+            </div>
+          )}
+
           {quickResiGroup && quickResiGroup.productCount > 1 && (
             <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/70 px-3 py-2 text-[11px] text-indigo-800 dark:border-indigo-900/60 dark:bg-indigo-950/40 dark:text-indigo-200">
-              1 bukti resi ini akan otomatis diterapkan ke semua{' '}
+              Bukti resi ini otomatis berlaku untuk semua{' '}
               <strong>{quickResiGroup.productCount} produk</strong> milik{' '}
               <strong>{quickResiGroup.canvasserName}</strong> pada tanggal{' '}
               <strong className="font-mono">{quickResiGroup.date}</strong>{' '}
@@ -3980,111 +4646,22 @@ export default function PaymentPage() {
                       quickResiGroup.records.length === 1
                         ? quickResiGroup.records[0].productId
                         : undefined,
-                    file: quickResiFile,
+                    file: quickResiQueue[0]?.file ?? null,
                   })}
                 </code>
               </div>
             )}
-          {/* Mobile: 2 tombol besar langsung Kamera atau Galeri/PDF */}
-          <div className="grid grid-cols-2 gap-3 sm:hidden">
-            <label className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-[var(--brand-primary)]/50 bg-[var(--brand-primary)]/5 px-3 py-5 text-center active:scale-[0.98]">
-              <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--brand-primary)] text-white shadow-xs">
-                <Camera className="h-5 w-5" />
-              </div>
-              <div>
-                <p className="text-xs font-bold text-[var(--text-primary)]">
-                  Foto Kamera
-                </p>
-                <p className="mt-0.5 text-[10px] text-[var(--text-muted)]">
-                  Langsung jepret struk
-                </p>
-              </div>
-              <input
-                type="file"
-                accept="image/jpeg,image/png,image/webp"
-                capture="environment"
-                onChange={handleQuickFileSelect}
-                className="hidden"
-              />
-            </label>
 
-            <label className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-5 text-center active:scale-[0.98]">
-              <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
-                <ImageIcon className="h-5 w-5" />
-              </div>
-              <div>
-                <p className="text-xs font-bold text-[var(--text-primary)]">
-                  Galeri / PDF
-                </p>
-                <p className="mt-0.5 text-[10px] text-[var(--text-muted)]">
-                  Screenshot / file WA
-                </p>
-              </div>
-              <input
-                type="file"
-                accept="image/jpeg,image/png,image/webp,application/pdf"
-                onChange={handleQuickFileSelect}
-                className="hidden"
-              />
-            </label>
-          </div>
-
-          {/* Desktop: dropzone klasik */}
-          <label className="hidden cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[var(--border-color)] bg-[var(--bg-page)] p-6 text-center transition hover:border-[var(--brand-primary)] sm:flex">
-            <UploadCloud className="mb-2 h-8 w-8 text-[var(--brand-primary)]" />
-            <span className="text-xs font-semibold text-[var(--text-primary)]">
-              {quickResiFile
-                ? `${quickResiFile.name} (${formatFileSize(quickResiFile.size)})`
-                : 'Klik untuk pilih foto / PDF bukti resi'}
-            </span>
-            <span className="mt-1 text-[11px] text-[var(--text-muted)]">
-              JPG, PNG, WebP, atau PDF (maks 10 MB) — disimpan ke cloudra.id S3
-            </span>
-            <input
-              type="file"
-              accept="image/jpeg,image/png,image/webp,application/pdf"
-              onChange={handleQuickFileSelect}
-              className="hidden"
-            />
-          </label>
-
-          {quickResiFile && (
-            <div className="overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-page)]">
-              {quickResiPreview && (
-                <div className="flex justify-center border-b border-[var(--border-color)] bg-slate-950/5 p-2 dark:bg-slate-950/40">
-                  <img
-                    src={quickResiPreview}
-                    alt="Preview resi"
-                    className="max-h-48 rounded-xl object-contain"
-                  />
-                </div>
-              )}
-              <div className="flex items-center justify-between p-3">
-                <div className="flex min-w-0 items-center gap-2.5">
-                  {!quickResiPreview && (
-                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-rose-50 text-rose-600 dark:bg-rose-950/60">
-                      <FileText className="h-5 w-5" />
-                    </div>
-                  )}
-                  <div className="min-w-0">
-                    <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                      {quickResiFile.name}
-                    </p>
-                    <p className="text-[11px] text-emerald-600 dark:text-emerald-400">
-                      {formatFileSize(quickResiFile.size)} • Siap diunggah
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setQuickResiFile(null)}
-                  className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-50 hover:text-rose-600"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-          )}
+          <PaymentReceiptQueue
+            items={quickResiQueue}
+            existingCount={quickResiGroup?.receipts.length ?? 0}
+            maxTotal={MAX_RECEIPTS_PER_GROUP}
+            defaultSenderName={quickSenderName}
+            defaultTransferDate={quickTransferDate}
+            onAddFiles={handleQuickAddFiles}
+            onRemoveItem={handleQuickRemoveFile}
+            onUpdateItem={handleQuickUpdateFile}
+          />
 
           <div>
             <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
@@ -4094,7 +4671,7 @@ export default function PaymentPage() {
               type="text"
               value={quickResiNote}
               onChange={(e) => setQuickResiNote(e.target.value)}
-              placeholder="Contoh: Transfer BCA a.n. Canvasser"
+              placeholder="Contoh: Transfer BCA tahap 2 a.n. Canvasser"
               className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--brand-primary)]"
             />
           </div>
@@ -4408,113 +4985,273 @@ export default function PaymentPage() {
       </Modal>
       )}
 
-      {/* Modal Preview File Resi */}
-      <Modal
-        open={Boolean(previewTarget)}
-        onClose={() => {
-          setPreviewTarget(null);
-          setPreviewData(null);
-        }}
-        title={`Bukti Resi — ${
-          previewTarget?.group?.canvasserName ??
-          previewTarget?.record.canvasserName ??
-          ''
-        }`}
-        subtitle={
-          previewTarget
-            ? previewTarget.group
-              ? previewTarget.group.isPreUpload
-                ? `${
-                    previewTarget.group.canvasserId || previewTarget.record.kode
-                  } • Menunggu Data Excel • Peruntukan Tgl ${previewTarget.group.date}`
-                : `${
-                    previewTarget.group.canvasserId || previewTarget.record.kode
-                  } • ${previewTarget.group.productCount} Produk (${formatNumber(
-                    previewTarget.group.totalProductQty
-                  )} pcs) • ${formatRupiah(
-                    previewTarget.group.totalNominal
-                  )} • Payment ${previewTarget.group.date}`
-              : `${
-                  previewTarget.record.canvasserId || previewTarget.record.kode
-                } • ${previewTarget.record.productName || 'Payment'} • ${formatRupiah(
-                  previewTarget.record.nominal
-                )} • Payment ${previewTarget.record.date}`
-            : ''
-        }
-        size="lg"
-        footer={
-          previewData && (
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="min-w-0 text-[var(--text-muted)]">
-                <p className="truncate font-mono text-[11px] font-semibold text-[var(--text-primary)]">
-                  {previewData.filename}
-                </p>
-                <p className="text-[11px]">
-                  Penyimpanan:{' '}
-                  <strong>
-                    {previewData.storage === 's3'
-                      ? 'Object Storage cloudra.id'
-                      : 'Fallback Lokal'}
-                  </strong>
-                </p>
+      {/* Modal Preview File Resi (Galeri Multi-Bukti) */}
+      {(() => {
+        const activeReceipt = previewTarget
+          ? previewTarget.receipts[previewTarget.activeIndex] ??
+            previewTarget.receipts[0] ??
+            null
+          : null;
+        const activePreviewData = activeReceipt
+          ? previewDataMap[activeReceipt.id] ?? null
+          : null;
+        const totalReceipts = previewTarget?.receipts.length ?? 0;
+        const previewGroup = previewTarget?.group;
+        const canUploadInPreview = Boolean(
+          previewGroup &&
+            canUploadResi &&
+            canAccessReceipt(previewGroup) &&
+            totalReceipts < MAX_RECEIPTS_PER_GROUP
+        );
+        const canDeleteActiveReceipt = Boolean(
+          activeReceipt &&
+            (previewGroup?.isPreUpload
+              ? canUploadResi && canAccessReceipt(previewGroup)
+              : isAdmin)
+        );
+
+        return (
+          <Modal
+            open={Boolean(previewTarget)}
+            onClose={() => {
+              setPreviewTarget(null);
+            }}
+            title={
+              <span className="flex items-center gap-2">
+                <span>
+                  Bukti Resi —{' '}
+                  {previewTarget?.group?.canvasserName ??
+                    previewTarget?.record.canvasserName ??
+                    ''}
+                </span>
+                {totalReceipts > 1 && (
+                  <span className="rounded-full bg-[var(--brand-primary)]/15 px-2 py-0.5 text-[11px] font-bold text-[var(--brand-primary)]">
+                    {(previewTarget?.activeIndex ?? 0) + 1} / {totalReceipts}
+                  </span>
+                )}
+              </span>
+            }
+            subtitle={
+              previewTarget
+                ? previewTarget.group
+                  ? previewTarget.group.isPreUpload
+                    ? `${
+                        previewTarget.group.canvasserId ||
+                        previewTarget.record.kode
+                      } • Menunggu Data Excel • Peruntukan Tgl ${
+                        previewTarget.group.date
+                      }`
+                    : `${
+                        previewTarget.group.canvasserId ||
+                        previewTarget.record.kode
+                      } • ${previewTarget.group.productCount} Produk (${formatNumber(
+                        previewTarget.group.totalProductQty
+                      )} pcs) • ${formatRupiah(
+                        previewTarget.group.totalNominal
+                      )} • Payment ${previewTarget.group.date}`
+                  : `${
+                      previewTarget.record.canvasserId ||
+                      previewTarget.record.kode
+                    } • ${
+                      previewTarget.record.productName || 'Payment'
+                    } • ${formatRupiah(
+                      previewTarget.record.nominal
+                    )} • Payment ${previewTarget.record.date}`
+                : ''
+            }
+            size="lg"
+            footer={
+              activeReceipt && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0 text-[var(--text-muted)]">
+                    <p className="truncate font-mono text-[11px] font-semibold text-[var(--text-primary)]">
+                      {activePreviewData?.filename || activeReceipt.resiFilename}
+                    </p>
+                    <p className="text-[11px]">
+                      {formatFileSize(activeReceipt.resiSize)} • Penyimpanan:{' '}
+                      <strong>
+                        {(activePreviewData?.storage ||
+                          activeReceipt.resiStorage) === 's3'
+                          ? 'Object Storage cloudra.id'
+                          : 'Fallback Lokal'}
+                      </strong>
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {canDeleteActiveReceipt && (
+                      <button
+                        type="button"
+                        disabled={
+                          deleteUploadMutation.isPending ||
+                          saveMutation.isPending
+                        }
+                        onClick={() =>
+                          void handleDeleteSingleReceipt(
+                            activeReceipt,
+                            previewGroup
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2 font-semibold text-rose-600 transition hover:bg-rose-600 hover:text-white dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Hapus Bukti</span>
+                      </button>
+                    )}
+                    {canUploadInPreview && previewGroup && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPreviewTarget(null);
+                          if (previewGroup.isPreUpload) {
+                            openStandaloneUploadModal(undefined, {
+                              targetDate: previewGroup.date,
+                              spv: previewGroup.spv,
+                              canvasserId: previewGroup.canvasserId,
+                              canvasserName: previewGroup.canvasserName,
+                              senderName:
+                                activeReceipt.senderName ||
+                                previewGroup.senderName,
+                            });
+                          } else {
+                            openQuickResiModal(previewGroup);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--brand-primary)]/40 bg-[var(--brand-primary)]/10 px-3 py-2 font-semibold text-[var(--brand-primary)] transition hover:bg-[var(--brand-primary)] hover:text-white"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>Tambah Bukti</span>
+                      </button>
+                    )}
+                    {activePreviewData && (
+                      <a
+                        href={activePreviewData.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] px-3.5 py-2 font-semibold text-white transition hover:bg-[var(--brand-primary-dark)]"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        <span>Buka / Unduh</span>
+                      </a>
+                    )}
+                  </div>
+                </div>
+              )
+            }
+          >
+            {/* Tab Switcher Galeri Multi-Bukti */}
+            {previewTarget && totalReceipts > 1 && (
+              <div className="mb-3 flex items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] p-2">
+                <button
+                  type="button"
+                  disabled={previewTarget.activeIndex <= 0}
+                  onClick={() =>
+                    void handleSelectPreviewIndex(previewTarget.activeIndex - 1)
+                  }
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] transition hover:border-[var(--brand-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+                  aria-label="Bukti sebelumnya"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+
+                <div className="flex flex-1 items-center gap-1.5 overflow-x-auto py-0.5">
+                  {previewTarget.receipts.map((rc, idx) => {
+                    const isActive = idx === previewTarget.activeIndex;
+                    return (
+                      <button
+                        key={rc.id}
+                        type="button"
+                        onClick={() => void handleSelectPreviewIndex(idx)}
+                        className={cn(
+                          'inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition',
+                          isActive
+                            ? 'border-[var(--brand-primary)] bg-[var(--brand-primary)] text-white shadow-xs'
+                            : 'border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--brand-primary)]/60 hover:text-[var(--text-primary)]'
+                        )}
+                      >
+                        {rc.resiMimeType === 'application/pdf' ? (
+                          <FileText className="h-3 w-3" />
+                        ) : (
+                          <ImageIcon className="h-3 w-3" />
+                        )}
+                        <span>Bukti #{idx + 1}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={previewTarget.activeIndex >= totalReceipts - 1}
+                  onClick={() =>
+                    void handleSelectPreviewIndex(previewTarget.activeIndex + 1)
+                  }
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] transition hover:border-[var(--brand-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+                  aria-label="Bukti berikutnya"
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </button>
               </div>
-              <a
-                href={previewData.url}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] px-3.5 py-2 font-semibold text-white transition hover:bg-[var(--brand-primary-dark)]"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                <span>Buka / Unduh File Asli</span>
-              </a>
-            </div>
-          )
-        }
-      >
-        {previewTarget &&
-          (previewTarget.record.senderName ||
-            previewTarget.record.transferDate) && (
-            <div className="mb-3 flex flex-wrap items-center gap-x-5 gap-y-1 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3.5 py-2 text-xs">
-              <span>
-                Nama Pengirim:{' '}
-                <strong className="text-[var(--text-primary)]">
-                  {previewTarget.record.senderName || '-'}
-                </strong>
-              </span>
-              <span>
-                Tanggal Transfer:{' '}
-                <strong className="font-mono text-[var(--text-primary)]">
-                  {previewTarget.record.transferDate || '-'}
-                </strong>
-              </span>
-            </div>
-          )}
-        {previewLoading ? (
-          <div className="py-12 text-center text-sm text-[var(--text-muted)]">
-            Membuat tautan aman (Presigned URL)...
-          </div>
-        ) : previewData ? (
-          previewData.mimeType === 'application/pdf' ? (
-            <iframe
-              src={previewData.url}
-              title={previewData.filename}
-              className="h-[65vh] w-full rounded-xl border border-[var(--border-color)]"
-            />
-          ) : (
-            <div className="flex justify-center">
-              <img
-                src={previewData.url}
-                alt={previewData.filename}
-                className="max-h-[65vh] rounded-xl border border-[var(--border-color)] object-contain"
-              />
-            </div>
-          )
-        ) : (
-          <div className="py-10 text-center text-sm text-[var(--text-muted)]">
-            File resi tidak tersedia.
-          </div>
-        )}
-      </Modal>
+            )}
+
+            {/* Metadata Bukti Aktif */}
+            {activeReceipt && (
+              <div className="mb-3 flex flex-wrap items-center gap-x-5 gap-y-1 rounded-xl border border-[var(--border-color)] bg-[var(--bg-page)] px-3.5 py-2 text-xs">
+                <span>
+                  Nama Pengirim:{' '}
+                  <strong className="text-[var(--text-primary)]">
+                    {activeReceipt.senderName || '-'}
+                  </strong>
+                </span>
+                <span>
+                  Tanggal Transfer:{' '}
+                  <strong className="font-mono text-[var(--text-primary)]">
+                    {activeReceipt.transferDate || '-'}
+                  </strong>
+                </span>
+                {activeReceipt.createdByName && (
+                  <span>
+                    Diunggah oleh:{' '}
+                    <strong className="text-[var(--text-primary)]">
+                      {activeReceipt.createdByName}
+                    </strong>
+                  </span>
+                )}
+                {activeReceipt.catatan && (
+                  <span className="w-full text-[11px] text-[var(--text-secondary)]">
+                    Catatan: {activeReceipt.catatan}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {previewLoading && !activePreviewData ? (
+              <div className="py-12 text-center text-sm text-[var(--text-muted)]">
+                Membuat tautan aman (Presigned URL)...
+              </div>
+            ) : activePreviewData ? (
+              activePreviewData.mimeType === 'application/pdf' ? (
+                <iframe
+                  src={activePreviewData.url}
+                  title={activePreviewData.filename}
+                  className="h-[62vh] w-full rounded-xl border border-[var(--border-color)]"
+                />
+              ) : (
+                <div className="flex justify-center">
+                  <img
+                    src={activePreviewData.url}
+                    alt={activePreviewData.filename}
+                    className="max-h-[62vh] rounded-xl border border-[var(--border-color)] object-contain"
+                  />
+                </div>
+              )
+            ) : (
+              <div className="py-10 text-center text-sm text-[var(--text-muted)]">
+                File resi tidak tersedia.
+              </div>
+            )}
+          </Modal>
+        );
+      })()}
     </AppShell>
   );
 }

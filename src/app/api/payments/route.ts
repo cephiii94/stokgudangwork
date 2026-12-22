@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
   applyReceiptToPayments,
+  countReceiptsForGroup,
   deletePayment,
   getPaymentsByIds,
   listPayments,
+  MAX_RECEIPTS_PER_PAYMENT_GROUP,
   savePayment,
   updatePaymentStatus,
 } from '@/lib/data/payment-service';
@@ -136,8 +138,15 @@ export async function POST(request: NextRequest) {
     let sourceFileId: string | undefined;
     let sourceFileName: string | undefined;
     let removeResi = false;
+    let removeReceiptId: string | undefined;
     let quickResiOnly = false;
-    let rawResiFile: File | null = null;
+    let rawResiFiles: File[] = [];
+    type PerFileMeta = {
+      senderName?: string;
+      transferDate?: string;
+      catatan?: string;
+    };
+    let parsedItemMeta: PerFileMeta[] = [];
     let uploadedResi:
       | {
           key: string;
@@ -199,11 +208,35 @@ export async function POST(request: NextRequest) {
       sourceFileName =
         String(formData.get('sourceFileName') || '').trim() || undefined;
       removeResi = String(formData.get('removeResi') || '') === 'true';
+      removeReceiptId =
+        String(formData.get('removeReceiptId') || '').trim() || undefined;
 
-      const file = formData.get('resi');
-      if (file instanceof File && file.size > 0) {
-        rawResiFile = file;
+      const rawItemMeta = String(formData.get('itemMeta') || '').trim();
+      if (rawItemMeta) {
+        try {
+          const parsed = JSON.parse(rawItemMeta);
+          if (Array.isArray(parsed)) {
+            parsedItemMeta = parsed.map((entry) => ({
+              senderName:
+                typeof entry?.senderName === 'string'
+                  ? entry.senderName.replace(/\s+/g, ' ').trim()
+                  : '',
+              transferDate:
+                typeof entry?.transferDate === 'string'
+                  ? entry.transferDate.trim()
+                  : '',
+              catatan:
+                typeof entry?.catatan === 'string' ? entry.catatan.trim() : '',
+            }));
+          }
+        } catch {
+          parsedItemMeta = [];
+        }
       }
+
+      rawResiFiles = formData
+        .getAll('resi')
+        .filter((entry): entry is File => entry instanceof File && entry.size > 0);
     } else {
       const body = (await request.json()) as {
         id?: string;
@@ -225,6 +258,7 @@ export async function POST(request: NextRequest) {
         sourceFileId?: string;
         sourceFileName?: string;
         removeResi?: boolean;
+        removeReceiptId?: string;
         quickResiOnly?: boolean;
       };
       id = body.id?.trim() || undefined;
@@ -260,28 +294,43 @@ export async function POST(request: NextRequest) {
       sourceFileId = body.sourceFileId?.trim() || undefined;
       sourceFileName = body.sourceFileName?.trim() || undefined;
       removeResi = Boolean(body.removeResi);
+      removeReceiptId = body.removeReceiptId?.trim() || undefined;
     }
+
+    const rawResiFile = rawResiFiles[0] ?? null;
 
     // Validasi wajib Nama Pengirim & Tanggal Transfer saat upload bukti resi
-    if (rawResiFile) {
-      if (!senderName) {
-        return NextResponse.json(
-          { error: 'Nama Pengirim wajib diisi sebelum upload bukti payment.' },
-          { status: 400 }
-        );
-      }
-      if (!transferDate || !/^\d{4}-\d{2}-\d{2}$/.test(transferDate)) {
-        return NextResponse.json(
-          {
-            error:
-              'Tanggal Transfer wajib diisi dengan format tanggal yang valid.',
-          },
-          { status: 400 }
-        );
+    if (rawResiFiles.length > 0) {
+      for (let i = 0; i < rawResiFiles.length; i++) {
+        const meta = parsedItemMeta[i];
+        const effSender = meta?.senderName || senderName;
+        const effTransferDate = meta?.transferDate || transferDate;
+        if (!effSender) {
+          return NextResponse.json(
+            {
+              error:
+                rawResiFiles.length > 1
+                  ? `Nama Pengirim wajib diisi untuk bukti ke-${i + 1}.`
+                  : 'Nama Pengirim wajib diisi sebelum upload bukti payment.',
+            },
+            { status: 400 }
+          );
+        }
+        if (!effTransferDate || !/^\d{4}-\d{2}-\d{2}$/.test(effTransferDate)) {
+          return NextResponse.json(
+            {
+              error:
+                rawResiFiles.length > 1
+                  ? `Tanggal Transfer pada bukti ke-${i + 1} wajib diisi dengan format valid.`
+                  : 'Tanggal Transfer wajib diisi dengan format tanggal yang valid.',
+            },
+            { status: 400 }
+          );
+        }
       }
     }
 
-    // Mode cepat: hanya upload/lampirkan resi untuk 1 record atau seluruh grup tanggal (diizinkan untuk user & admin)
+    // Mode cepat: tambah 1 atau banyak bukti resi / hapus bukti untuk seluruh grup tanggal (diizinkan untuk user & admin)
     const targetIds = Array.from(
       new Set([...ids, ...(id ? [id] : [])].filter(Boolean))
     );
@@ -296,11 +345,14 @@ export async function POST(request: NextRequest) {
       const primary = existingList[0];
       const resolvedSpv =
         existingList.find((r) => r.spv)?.spv ?? primary.spv;
+      const resolvedCanvId =
+        existingList.find((r) => r.canvasserId)?.canvasserId ??
+        primary.canvasserId;
 
       const isAdminUser = !isNeonAuthConfigured() || user?.role === 'admin';
-      if (removeResi && !isAdminUser) {
+      if ((removeResi || removeReceiptId) && !isAdminUser) {
         return NextResponse.json(
-          { error: 'Hanya Admin yang dapat menghapus resi.' },
+          { error: 'Hanya Admin yang dapat menghapus bukti resi yang sudah match.' },
           { status: 403 }
         );
       }
@@ -319,37 +371,79 @@ export async function POST(request: NextRequest) {
           }
         }
       }
-      if (!rawResiFile && !removeResi) {
+      if (rawResiFiles.length === 0 && !removeResi && !removeReceiptId) {
         return NextResponse.json(
           { error: 'File resi wajib dipilih.' },
           { status: 400 }
         );
       }
 
-      if (rawResiFile) {
-        const arrayBuffer = await rawResiFile.arrayBuffer();
+      if (rawResiFiles.length > 0) {
+        const existingGroupCount = await countReceiptsForGroup({
+          targetDate: primary.date,
+          canvasserId: resolvedCanvId,
+          canvasserName: primary.canvasserName,
+        });
+        if (
+          existingGroupCount + rawResiFiles.length >
+          MAX_RECEIPTS_PER_PAYMENT_GROUP
+        ) {
+          const remainingSlots = Math.max(
+            0,
+            MAX_RECEIPTS_PER_PAYMENT_GROUP - existingGroupCount
+          );
+          return NextResponse.json(
+            {
+              error:
+                remainingSlots === 0
+                  ? `Tagihan ini sudah mencapai batas maksimal ${MAX_RECEIPTS_PER_PAYMENT_GROUP} bukti transfer.`
+                  : `Maksimal ${MAX_RECEIPTS_PER_PAYMENT_GROUP} bukti transfer per tagihan harian (saat ini sudah ada ${existingGroupCount}, sisa slot ${remainingSlots} file).`,
+            },
+            { status: 400 }
+          );
+        }
+      }
+
+      const uploadedItems = [];
+      for (let i = 0; i < rawResiFiles.length; i++) {
+        const file = rawResiFiles[i];
+        const meta = parsedItemMeta[i];
+        const effSender = meta?.senderName || senderName;
+        const effTransferDate = meta?.transferDate || transferDate;
+        const effNote = meta?.catatan || catatan;
+
+        const arrayBuffer = await file.arrayBuffer();
         const buffer = Buffer.from(arrayBuffer);
-        uploadedResi = await uploadReceiptToStorage({
+        const uploaded = await uploadReceiptToStorage({
           buffer,
-          filename: rawResiFile.name || 'resi',
-          mimeType: rawResiFile.type || 'application/octet-stream',
+          filename: file.name || 'resi',
+          mimeType: file.type || 'application/octet-stream',
           paymentCode: primary.kode,
           spv: resolvedSpv,
           canvasserName: primary.canvasserName,
           paymentDate: primary.date,
-          senderName,
-          transferDate,
+          senderName: effSender,
+          transferDate: effTransferDate,
           productId: existingList.length === 1 ? primary.productId : '',
+        });
+        uploadedItems.push({
+          resi: uploaded,
+          senderName: effSender,
+          transferDate: effTransferDate,
+          catatan: effNote,
         });
       }
 
       const batchResult = await applyReceiptToPayments({
         ids: existingList.map((r) => r.id),
-        senderName: uploadedResi ? senderName : primary.senderName,
-        transferDate: uploadedResi ? transferDate : primary.transferDate,
+        senderName,
+        transferDate,
         catatan,
-        resi: uploadedResi,
+        receipts: uploadedItems,
         removeResi,
+        removeReceiptId,
+        createdById: user?.id ?? null,
+        createdByName: user?.name || 'Admin',
       });
 
       return NextResponse.json(
@@ -357,6 +451,7 @@ export async function POST(request: NextRequest) {
           record: batchResult.records[0] ?? primary,
           records: batchResult.records,
           updatedCount: batchResult.records.length,
+          addedCount: batchResult.addedCount,
           storage: batchResult.storage,
         },
         { status: 200 }

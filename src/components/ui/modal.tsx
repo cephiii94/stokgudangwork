@@ -48,14 +48,14 @@ export function Modal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/60 p-0 backdrop-blur-xs sm:items-center sm:p-4"
+      className="animate-dialog-backdrop fixed inset-0 z-50 flex items-end justify-center bg-slate-950/45 p-0 backdrop-blur-md sm:items-center sm:p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div
         className={cn(
-          'flex max-h-[92vh] w-full flex-col overflow-hidden rounded-t-3xl border border-[var(--border-color)] bg-[var(--bg-surface)] shadow-2xl sm:max-h-[90vh] sm:rounded-2xl',
+          'animate-dialog-card glass-modal flex max-h-[92vh] w-full flex-col overflow-hidden rounded-t-3xl sm:max-h-[90vh] sm:rounded-3xl',
           SIZE_CLASSES[size]
         )}
       >

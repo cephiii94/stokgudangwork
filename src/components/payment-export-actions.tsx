@@ -287,7 +287,9 @@ export function PaymentExportActions({
   const zipScopedRecords = useMemo(() => {
     if (!canAccessReceipt) return periodFilteredRecords;
     return periodFilteredRecords.map((r) =>
-      r.resiKey && !canAccessReceipt(r) ? { ...r, resiKey: null } : r
+      (r.resiKey || (r.receipts && r.receipts.length > 0)) && !canAccessReceipt(r)
+        ? { ...r, resiKey: null, receipts: [] }
+        : r
     );
   }, [periodFilteredRecords, canAccessReceipt]);
 

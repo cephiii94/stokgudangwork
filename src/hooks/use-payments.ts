@@ -77,6 +77,7 @@ export function useSavePayment() {
         record: PaymentRecord;
         records?: PaymentRecord[];
         updatedCount?: number;
+        addedCount?: number;
         storage: 'neon' | 'local_file';
       };
     },
@@ -104,6 +105,7 @@ export function useUpdatePaymentStatus() {
         record: PaymentRecord;
         records?: PaymentRecord[];
         updatedCount?: number;
+        addedCount?: number;
         storage: 'neon' | 'local_file';
       };
     },
@@ -144,6 +146,8 @@ export function useSavePaymentUpload() {
       }
       return json as {
         upload: PaymentUploadRecord;
+        uploads?: PaymentUploadRecord[];
+        addedCount?: number;
         matchedImmediately: boolean;
         matchedCount: number;
         replacedExistingPending: boolean;
@@ -173,11 +177,13 @@ export function useDeletePaymentUpload() {
       }
       return json as {
         deleted: boolean;
+        remainingReceiptsCount?: number;
         storage: 'neon' | 'local_file';
       };
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['payments'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-excel-files'] });
     },
   });
 }

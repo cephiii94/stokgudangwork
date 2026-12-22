@@ -79,6 +79,22 @@ export type PaymentStatus = 'belum_upload' | 'sudah_upload' | 'menunggu_excel';
 
 export type PaymentUploadMatchStatus = 'menunggu_excel' | 'matched';
 
+export interface PaymentReceiptItem {
+  id: string;
+  kode: string;
+  senderName: string;
+  transferDate: string | null; // YYYY-MM-DD
+  catatan: string;
+  resiKey: string;
+  resiFilename: string;
+  resiMimeType: string;
+  resiSize: number;
+  resiStorage: 's3' | 'local';
+  createdByName: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface PaymentUploadRecord {
   id: string;
   kode: string;
@@ -128,6 +144,7 @@ export interface PaymentRecord {
   resiMimeType: string | null;
   resiSize: number | null;
   resiStorage: 's3' | 'local' | null;
+  receipts?: PaymentReceiptItem[];
   createdByName: string;
   createdAt?: string;
   updatedAt?: string;

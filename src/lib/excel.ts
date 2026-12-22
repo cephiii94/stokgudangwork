@@ -7,6 +7,7 @@ import type {
   EmployeeRecord,
   ExcelUploadFile,
   GudangItem,
+  PaymentReceiptItem,
   PaymentRecord,
   StockOpnameRecord,
   SyncCanvasserRawItem,
@@ -525,6 +526,46 @@ function sanitizeExportSlug(raw: string | undefined): string {
     .slice(0, 48);
 }
 
+function getEffectiveReceiptsForExport(
+  r: PaymentRecord
+): PaymentReceiptItem[] {
+  if (r.receipts && r.receipts.length > 0) {
+    return r.receipts.filter((item) => Boolean(item.resiKey));
+  }
+  if (!r.resiKey) return [];
+  return [
+    {
+      id: r.id,
+      kode: r.kode,
+      senderName: r.senderName || '',
+      transferDate: r.transferDate || null,
+      catatan: r.catatan || '',
+      resiKey: r.resiKey,
+      resiFilename: r.resiFilename || 'resi',
+      resiMimeType: r.resiMimeType || 'application/octet-stream',
+      resiSize: r.resiSize ?? 0,
+      resiStorage: r.resiStorage === 'local' ? 'local' : 's3',
+      createdByName: r.createdByName || 'Admin',
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+    },
+  ];
+}
+
+function summarizeDistinctValues(values: Array<string | null | undefined>): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const val of values) {
+    const clean = (val ?? '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out.join('; ');
+}
+
 function buildPaymentWorksheet(
   records: PaymentRecord[],
   options?: PaymentExcelExportOptions
@@ -535,15 +576,33 @@ function buildPaymentWorksheet(
   const includeLocalCol = Boolean(localMap);
   const emptyVal = options?.preserveEmptyForReimport ? '' : '-';
 
+  const effectiveReceiptsPerRow = records.map((r) =>
+    getEffectiveReceiptsForExport(r)
+  );
+
   const rows = records.map((r, idx) => {
-    const hasResi = Boolean(r.resiKey);
-    const onlineUrl = hasResi
-      ? buildPaymentReceiptOnlineUrl(r.id, origin)
+    const receiptList = effectiveReceiptsPerRow[idx];
+    const primaryReceipt = receiptList[0] ?? null;
+    const hasResi = Boolean(primaryReceipt);
+    const extraCount = Math.max(0, receiptList.length - 1);
+    const onlineUrl = primaryReceipt
+      ? buildPaymentReceiptOnlineUrl(primaryReceipt.id, origin)
       : emptyVal;
-    const localPath = hasResi && r.resiKey ? localMap?.[r.resiKey] : undefined;
+    const localPath = primaryReceipt
+      ? localMap?.[primaryReceipt.resiKey]
+      : undefined;
     const isFailedLocal = Boolean(
-      hasResi && r.resiKey && failedKeys?.has(r.resiKey)
+      primaryReceipt && failedKeys?.has(primaryReceipt.resiKey)
     );
+
+    const combinedSenders =
+      summarizeDistinctValues(receiptList.map((rc) => rc.senderName)) ||
+      r.senderName ||
+      emptyVal;
+    const combinedFilenames =
+      summarizeDistinctValues(receiptList.map((rc) => rc.resiFilename)) ||
+      r.resiFilename ||
+      emptyVal;
 
     const baseRow: Record<string, string | number> = {
       No: r.rowNo ?? idx + 1,
@@ -561,18 +620,22 @@ function buildPaymentWorksheet(
           : r.status === 'menunggu_excel'
           ? 'Menunggu Excel'
           : 'Belum Upload',
-      'Nama Pengirim': r.senderName || emptyVal,
-      'Tanggal Transfer': r.transferDate
-        ? formatIsoToDmy(r.transferDate)
-        : emptyVal,
-      'File Resi': r.resiFilename || emptyVal,
+      'Jumlah Bukti': receiptList.length,
+      'Nama Pengirim': combinedSenders,
+      'Tanggal Transfer':
+        primaryReceipt?.transferDate || r.transferDate
+          ? formatIsoToDmy(primaryReceipt?.transferDate || r.transferDate || '')
+          : emptyVal,
+      'File Resi': combinedFilenames,
     };
 
     if (includeLocalCol) {
       baseRow['Bukti Lokal (Arsip)'] = !hasResi
         ? '-'
         : localPath
-        ? `Buka Bukti (${r.resiFilename || 'File'})`
+        ? extraCount > 0
+          ? `Buka Bukti #1 (+${extraCount} di sheet Daftar Bukti)`
+          : `Buka Bukti (${primaryReceipt?.resiFilename || 'File'})`
         : isFailedLocal
         ? 'Gagal unduh (gunakan Link Online)'
         : '-';
@@ -588,8 +651,7 @@ function buildPaymentWorksheet(
   const ws = XLSX.utils.json_to_sheet(rows);
 
   // Pasang native OOXML hyperlink pada kolom bukti agar langsung bisa diklik di Excel / Google Sheets
-  const headers =
-    rows.length > 0 ? Object.keys(rows[0]) : [];
+  const headers = rows.length > 0 ? Object.keys(rows[0]) : [];
   const localColIdx = includeLocalCol
     ? headers.indexOf('Bukti Lokal (Arsip)')
     : -1;
@@ -597,12 +659,13 @@ function buildPaymentWorksheet(
     includeLocalCol ? 'Link Online' : 'Link Bukti Payment'
   );
 
-  records.forEach((r, idx) => {
+  records.forEach((_r, idx) => {
     const rowIdx = idx + 1; // Baris 0 adalah header
-    if (!r.resiKey) return;
+    const primaryReceipt = effectiveReceiptsPerRow[idx]?.[0];
+    if (!primaryReceipt) return;
 
-    if (localColIdx >= 0 && localMap?.[r.resiKey]) {
-      const localPath = localMap[r.resiKey];
+    if (localColIdx >= 0 && localMap?.[primaryReceipt.resiKey]) {
+      const localPath = localMap[primaryReceipt.resiKey];
       const addr = XLSX.utils.encode_cell({ r: rowIdx, c: localColIdx });
       if (ws[addr]) {
         ws[addr].l = {
@@ -613,7 +676,7 @@ function buildPaymentWorksheet(
     }
 
     if (onlineColIdx >= 0) {
-      const url = buildPaymentReceiptOnlineUrl(r.id, origin);
+      const url = buildPaymentReceiptOnlineUrl(primaryReceipt.id, origin);
       const addr = XLSX.utils.encode_cell({ r: rowIdx, c: onlineColIdx });
       if (ws[addr]) {
         ws[addr].l = {
@@ -637,10 +700,11 @@ function buildPaymentWorksheet(
         { wch: 14 }, // Total Product
         { wch: 16 }, // Total Payment
         { wch: 15 }, // Status Resi
-        { wch: 22 }, // Nama Pengirim
+        { wch: 13 }, // Jumlah Bukti
+        { wch: 24 }, // Nama Pengirim
         { wch: 16 }, // Tanggal Transfer
-        { wch: 36 }, // File Resi
-        { wch: 38 }, // Bukti Lokal (Arsip)
+        { wch: 38 }, // File Resi
+        { wch: 42 }, // Bukti Lokal (Arsip)
         { wch: 52 }, // Link Online
         { wch: 28 }, // Catatan
       ]
@@ -655,11 +719,164 @@ function buildPaymentWorksheet(
         { wch: 14 }, // Total Product
         { wch: 16 }, // Total Payment
         { wch: 15 }, // Status Resi
-        { wch: 22 }, // Nama Pengirim
+        { wch: 13 }, // Jumlah Bukti
+        { wch: 24 }, // Nama Pengirim
         { wch: 16 }, // Tanggal Transfer
-        { wch: 36 }, // File Resi
+        { wch: 38 }, // File Resi
         { wch: 54 }, // Link Bukti Payment
         { wch: 28 }, // Catatan
+      ];
+
+  return ws;
+}
+
+function buildPaymentReceiptsWorksheet(
+  records: PaymentRecord[],
+  options?: PaymentExcelExportOptions
+): XLSX.WorkSheet | null {
+  const origin = resolveAppOrigin(options?.appOrigin);
+  const localMap = options?.localReceiptPathByResiKey;
+  const failedKeys = options?.failedResiKeys;
+  const includeLocalCol = Boolean(localMap);
+
+  interface ReceiptRowEntry {
+    date: string;
+    spv: string;
+    canvasserId: string;
+    canvasserName: string;
+    receiptIndex: number;
+    receipt: PaymentReceiptItem;
+  }
+
+  const seenGroupResi = new Set<string>();
+  const groupCountMap = new Map<string, number>();
+  const entries: ReceiptRowEntry[] = [];
+
+  for (const r of records) {
+    const receipts = getEffectiveReceiptsForExport(r);
+    if (receipts.length === 0) continue;
+    const canvPart = (r.canvasserId || r.canvasserName).trim().toLowerCase();
+    const groupKey = `${r.date}::${canvPart}`;
+
+    for (const rc of receipts) {
+      const dedupKey = `${groupKey}::${rc.resiKey}`;
+      if (seenGroupResi.has(dedupKey)) continue;
+      seenGroupResi.add(dedupKey);
+      const nextIdx = (groupCountMap.get(groupKey) ?? 0) + 1;
+      groupCountMap.set(groupKey, nextIdx);
+      entries.push({
+        date: r.date,
+        spv: r.spv || '-',
+        canvasserId: r.canvasserId || '-',
+        canvasserName: r.canvasserName,
+        receiptIndex: nextIdx,
+        receipt: rc,
+      });
+    }
+  }
+
+  if (entries.length === 0) return null;
+
+  const rows = entries.map((e, idx) => {
+    const onlineUrl = buildPaymentReceiptOnlineUrl(e.receipt.id, origin);
+    const localPath = localMap?.[e.receipt.resiKey];
+    const isFailedLocal = Boolean(failedKeys?.has(e.receipt.resiKey));
+
+    const row: Record<string, string | number> = {
+      No: idx + 1,
+      'Tanggal Tagihan': formatIsoToDmy(e.date),
+      SPV: e.spv,
+      'Canvasser ID': e.canvasserId,
+      'Canvasser Name': e.canvasserName,
+      'Bukti Ke': `Bukti #${e.receiptIndex}`,
+      'Kode Bukti': e.receipt.kode || '-',
+      'Nama Pengirim': e.receipt.senderName || '-',
+      'Tanggal Transfer': e.receipt.transferDate
+        ? formatIsoToDmy(e.receipt.transferDate)
+        : '-',
+      'Nama File': e.receipt.resiFilename || '-',
+    };
+
+    if (includeLocalCol) {
+      row['Bukti Lokal (Arsip)'] = localPath
+        ? `Buka Bukti (${e.receipt.resiFilename || 'File'})`
+        : isFailedLocal
+        ? 'Gagal unduh (gunakan Link Online)'
+        : '-';
+      row['Link Online'] = onlineUrl;
+    } else {
+      row['Link Bukti Payment'] = onlineUrl;
+    }
+
+    row['Diunggah Oleh'] = e.receipt.createdByName || '-';
+    row['Catatan'] = e.receipt.catatan || '';
+    return row;
+  });
+
+  const ws = XLSX.utils.json_to_sheet(rows);
+  const headers = rows.length > 0 ? Object.keys(rows[0]) : [];
+  const localColIdx = includeLocalCol
+    ? headers.indexOf('Bukti Lokal (Arsip)')
+    : -1;
+  const onlineColIdx = headers.indexOf(
+    includeLocalCol ? 'Link Online' : 'Link Bukti Payment'
+  );
+
+  entries.forEach((e, idx) => {
+    const rowIdx = idx + 1;
+    if (localColIdx >= 0 && localMap?.[e.receipt.resiKey]) {
+      const localPath = localMap[e.receipt.resiKey];
+      const addr = XLSX.utils.encode_cell({ r: rowIdx, c: localColIdx });
+      if (ws[addr]) {
+        ws[addr].l = {
+          Target: localPath,
+          Tooltip: `Buka bukti lokal: ${localPath} (Extract ZIP terlebih dahulu)`,
+        };
+      }
+    }
+    if (onlineColIdx >= 0) {
+      const url = buildPaymentReceiptOnlineUrl(e.receipt.id, origin);
+      const addr = XLSX.utils.encode_cell({ r: rowIdx, c: onlineColIdx });
+      if (ws[addr]) {
+        ws[addr].l = {
+          Target: url,
+          Tooltip: 'Klik untuk membuka bukti payment (memerlukan login)',
+        };
+      }
+    }
+  });
+
+  ws['!cols'] = includeLocalCol
+    ? [
+        { wch: 6 },
+        { wch: 15 },
+        { wch: 22 },
+        { wch: 15 },
+        { wch: 24 },
+        { wch: 11 },
+        { wch: 24 },
+        { wch: 22 },
+        { wch: 16 },
+        { wch: 36 },
+        { wch: 38 },
+        { wch: 52 },
+        { wch: 18 },
+        { wch: 28 },
+      ]
+    : [
+        { wch: 6 },
+        { wch: 15 },
+        { wch: 22 },
+        { wch: 15 },
+        { wch: 24 },
+        { wch: 11 },
+        { wch: 24 },
+        { wch: 22 },
+        { wch: 16 },
+        { wch: 36 },
+        { wch: 54 },
+        { wch: 18 },
+        { wch: 28 },
       ];
 
   return ws;
@@ -672,6 +889,10 @@ export function buildPaymentsWorkbookBytes(
   const wb = XLSX.utils.book_new();
   const ws = buildPaymentWorksheet(records, options);
   XLSX.utils.book_append_sheet(wb, ws, 'Payment');
+  const receiptsWs = buildPaymentReceiptsWorksheet(records, options);
+  if (receiptsWs) {
+    XLSX.utils.book_append_sheet(wb, receiptsWs, 'Daftar Bukti');
+  }
   const out = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
   return new Uint8Array(out);
 }
@@ -683,6 +904,10 @@ export function exportPaymentsToExcel(
   const wb = XLSX.utils.book_new();
   const ws = buildPaymentWorksheet(records, options);
   XLSX.utils.book_append_sheet(wb, ws, 'Payment');
+  const receiptsWs = buildPaymentReceiptsWorksheet(records, options);
+  if (receiptsWs) {
+    XLSX.utils.book_append_sheet(wb, receiptsWs, 'Daftar Bukti');
+  }
   const suffix = sanitizeExportSlug(options?.filenameSuffix);
   const datePart = new Date().toISOString().slice(0, 10);
   const filename = suffix

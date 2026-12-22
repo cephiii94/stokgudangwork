@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import type {
+  PaymentReceiptItem,
   PaymentRecord,
   PaymentStatus,
   PaymentUploadMatchStatus,
@@ -9,6 +10,8 @@ import type {
   SyncMode,
   SyncPaymentRawItem,
 } from '@/types/stock';
+
+export const MAX_RECEIPTS_PER_PAYMENT_GROUP = 10;
 import { getNeonSql } from '@/lib/db/neon';
 import { isS3StorageConfigured } from '@/lib/db/config';
 import { deleteReceiptFromStorage } from '@/lib/storage/s3';
@@ -155,6 +158,56 @@ async function ensurePaymentSchema(): Promise<void> {
         await sql`
           CREATE INDEX IF NOT EXISTS idx_payment_uploads_resi_key
           ON public.payment_uploads (resi_key)
+        `;
+        // Backfill idempoten: salin bukti resi lama dari public.payments ke public.payment_uploads
+        // agar seluruh transaksi historis mendukung multi-resi tanpa kehilangan file lama
+        await sql`
+          INSERT INTO public.payment_uploads (
+            kode, target_date, spv, canvasser_id, canvasser_name,
+            sender_name, transfer_date, catatan,
+            resi_key, resi_filename, resi_mime_type, resi_size, resi_storage,
+            match_status, matched_at, matched_count,
+            created_by, created_by_name, created_at, updated_at
+          )
+          SELECT DISTINCT ON (
+            p.tanggal,
+            LOWER(COALESCE(NULLIF(TRIM(p.canvasser_id), ''), TRIM(p.canvasser_name))),
+            p.resi_key
+          )
+            'LEG-' || to_char(p.tanggal, 'YYYYMMDD') || '-' || SUBSTRING(REPLACE(gen_random_uuid()::text, '-', ''), 1, 8),
+            p.tanggal,
+            COALESCE(p.spv, ''),
+            COALESCE(p.canvasser_id, ''),
+            p.canvasser_name,
+            COALESCE(NULLIF(TRIM(p.sender_name), ''), p.canvasser_name),
+            COALESCE(p.transfer_date, p.tanggal),
+            COALESCE(p.catatan, ''),
+            p.resi_key,
+            COALESCE(NULLIF(p.resi_filename, ''), 'resi'),
+            COALESCE(NULLIF(p.resi_mime_type, ''), 'application/octet-stream'),
+            COALESCE(p.resi_size, 0),
+            COALESCE(NULLIF(p.resi_storage, ''), 's3'),
+            'matched',
+            COALESCE(p.updated_at, NOW()),
+            1,
+            p.created_by,
+            COALESCE(NULLIF(p.created_by_name, ''), 'Admin'),
+            COALESCE(p.created_at, NOW()),
+            COALESCE(p.updated_at, NOW())
+          FROM public.payments p
+          WHERE p.resi_key IS NOT NULL
+            AND p.resi_key <> ''
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.payment_uploads u
+              WHERE u.resi_key = p.resi_key
+                AND u.target_date = p.tanggal
+            )
+          ORDER BY
+            p.tanggal,
+            LOWER(COALESCE(NULLIF(TRIM(p.canvasser_id), ''), TRIM(p.canvasser_name))),
+            p.resi_key,
+            p.created_at ASC
         `;
       } catch (err) {
         schemaReadyPromise = null;
@@ -403,6 +456,91 @@ function allocateUniqueImportKey(
   return candidate;
 }
 
+function uploadRecordToReceiptItem(u: PaymentUploadRecord): PaymentReceiptItem {
+  return {
+    id: u.id,
+    kode: u.kode,
+    senderName: u.senderName,
+    transferDate: u.transferDate || null,
+    catatan: u.catatan,
+    resiKey: u.resiKey,
+    resiFilename: u.resiFilename,
+    resiMimeType: u.resiMimeType,
+    resiSize: u.resiSize,
+    resiStorage: u.resiStorage,
+    createdByName: u.createdByName,
+    createdAt: u.createdAt,
+    updatedAt: u.updatedAt,
+  };
+}
+
+function buildFallbackReceiptFromPayment(
+  rec: PaymentRecord
+): PaymentReceiptItem | null {
+  if (!rec.resiKey) return null;
+  return {
+    id: rec.id,
+    kode: rec.kode,
+    senderName: rec.senderName || '',
+    transferDate: rec.transferDate || null,
+    catatan: rec.catatan || '',
+    resiKey: rec.resiKey,
+    resiFilename: rec.resiFilename || 'resi',
+    resiMimeType: rec.resiMimeType || 'application/octet-stream',
+    resiSize: rec.resiSize ?? 0,
+    resiStorage: rec.resiStorage === 'local' ? 'local' : 's3',
+    createdByName: rec.createdByName || 'Admin',
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+  };
+}
+
+function attachReceiptsToPaymentRecords(
+  records: PaymentRecord[],
+  uploads: PaymentUploadRecord[]
+): PaymentRecord[] {
+  if (records.length === 0) return records;
+
+  // Urutkan kronologis (paling awal = Bukti 1, dst.)
+  const sortedUploads = [...uploads].sort((a, b) =>
+    `${a.createdAt ?? ''}-${a.id}`.localeCompare(`${b.createdAt ?? ''}-${b.id}`)
+  );
+
+  const uploadsByDate = new Map<string, PaymentUploadRecord[]>();
+  for (const u of sortedUploads) {
+    if (!u.targetDate || !u.resiKey) continue;
+    const list = uploadsByDate.get(u.targetDate);
+    if (list) list.push(u);
+    else uploadsByDate.set(u.targetDate, [u]);
+  }
+
+  return records.map((rec) => {
+    const candidates = uploadsByDate.get(rec.date) ?? [];
+    const receiptList: PaymentReceiptItem[] = [];
+    const seenKeys = new Set<string>();
+
+    for (const u of candidates) {
+      if (!doesUploadMatchPaymentRow(u, rec)) continue;
+      if (seenKeys.has(u.resiKey)) continue;
+      seenKeys.add(u.resiKey);
+      receiptList.push(uploadRecordToReceiptItem(u));
+    }
+
+    if (rec.resiKey && !seenKeys.has(rec.resiKey)) {
+      const fallback = buildFallbackReceiptFromPayment(rec);
+      if (fallback) {
+        receiptList.unshift(fallback);
+        seenKeys.add(rec.resiKey);
+      }
+    }
+
+    return {
+      ...rec,
+      receipts: receiptList,
+    };
+  });
+}
+
 export async function listPayments(filters?: {
   date?: string;
   month?: string;
@@ -450,7 +588,7 @@ export async function listPayments(filters?: {
         ? `%${filters.search.trim().toLowerCase()}%`
         : null;
 
-      const [rows, pendingRes] = await Promise.all([
+      const [rows, pendingRes, matchedUploadsRes] = await Promise.all([
         includePayments
           ? (sql`
               SELECT
@@ -498,10 +636,25 @@ export async function listPayments(filters?: {
               uploads: [] as PaymentUploadRecord[],
               storage: 'neon' as const,
             }),
+        includePayments
+          ? listPaymentUploads({
+              date: filters?.date,
+              month: filters?.month,
+              matchStatus: 'matched',
+            })
+          : Promise.resolve({
+              uploads: [] as PaymentUploadRecord[],
+              storage: 'neon' as const,
+            }),
       ]);
 
+      const hydratedRecords = attachReceiptsToPaymentRecords(
+        rows.map(mapRowToPayment),
+        matchedUploadsRes.uploads
+      );
+
       return {
-        records: rows.map(mapRowToPayment),
+        records: hydratedRecords,
         pendingUploads: pendingRes.uploads,
         storage: 'neon',
         objectStorageConfigured,
@@ -556,9 +709,9 @@ export async function listPayments(filters?: {
     });
   }
 
-  const pendingUploads = includePendingUploads
-    ? (
-        await listPaymentUploads({
+  const [pendingUploadsRes, matchedUploadsRes] = await Promise.all([
+    includePendingUploads
+      ? listPaymentUploads({
           date: filters?.date,
           month: filters?.month,
           spv: filters?.spv,
@@ -566,12 +719,24 @@ export async function listPayments(filters?: {
           matchStatus: 'menunggu_excel',
           search: filters?.search,
         })
-      ).uploads
-    : [];
+      : Promise.resolve({ uploads: [] as PaymentUploadRecord[] }),
+    includePayments
+      ? listPaymentUploads({
+          date: filters?.date,
+          month: filters?.month,
+          matchStatus: 'matched',
+        })
+      : Promise.resolve({ uploads: [] as PaymentUploadRecord[] }),
+  ]);
+
+  const hydratedLocalRecords = attachReceiptsToPaymentRecords(
+    records,
+    matchedUploadsRes.uploads
+  );
 
   return {
-    records,
-    pendingUploads,
+    records: hydratedLocalRecords,
+    pendingUploads: pendingUploadsRes.uploads,
     storage: 'local_file',
     objectStorageConfigured,
   };
@@ -1010,7 +1175,7 @@ export async function reconcilePaymentUploadsWithPayments(): Promise<ReconcilePa
           match_status, matched_at, matched_count,
           created_by, created_by_name, created_at, updated_at
         FROM public.payment_uploads
-        ORDER BY updated_at DESC, created_at DESC
+        ORDER BY created_at ASC, id ASC
       `) as Array<Record<string, unknown>>;
 
       const uploads = uploadRows.map(mapRowToPaymentUpload);
@@ -1192,9 +1357,7 @@ export async function reconcilePaymentUploadsWithPayments(): Promise<ReconcilePa
   }
 
   const sortedUploads = [...uploads].sort((a, b) =>
-    `${b.updatedAt ?? b.createdAt ?? ''}`.localeCompare(
-      `${a.updatedAt ?? a.createdAt ?? ''}`
-    )
+    `${a.createdAt ?? ''}-${a.id}`.localeCompare(`${b.createdAt ?? ''}-${b.id}`)
   );
 
   const nowIso = new Date().toISOString();
@@ -1306,8 +1469,332 @@ export async function reconcilePaymentUploadsWithPayments(): Promise<ReconcilePa
 }
 
 /**
- * Sinkronkan `payment_uploads` ketika user/admin langsung mengganti atau menghapus resi
- * pada baris `public.payments` yang sudah ada (agar pre-upload tidak menyimpan resi basi).
+ * Hitung jumlah bukti transfer yang sudah tersimpan untuk grup (Peruntukan Tanggal + Canvasser).
+ */
+export async function countReceiptsForGroup(group: {
+  targetDate: string;
+  canvasserId?: string;
+  canvasserName: string;
+}): Promise<number> {
+  const cleanDate = group.targetDate.trim();
+  if (!cleanDate) return 0;
+
+  const sql = getNeonSql();
+  if (sql) {
+    try {
+      await ensurePaymentSchema();
+      const rows = (await sql`
+        SELECT
+          id, kode, target_date, spv, canvasser_id, canvasser_name,
+          sender_name, transfer_date, catatan,
+          resi_key, resi_filename, resi_mime_type, resi_size, resi_storage,
+          match_status, matched_at, matched_count,
+          created_by, created_by_name, created_at, updated_at
+        FROM public.payment_uploads
+        WHERE target_date = ${cleanDate}::date
+      `) as Array<Record<string, unknown>>;
+      return rows
+        .map(mapRowToPaymentUpload)
+        .filter((u) => doesCanvasserIdentityMatch(u, group)).length;
+    } catch (err) {
+      console.warn('[countReceiptsForGroup neon fallback]', err);
+    }
+  }
+
+  const uploads = await readLocalPaymentUploads();
+  return uploads.filter(
+    (u) => u.targetDate === cleanDate && doesCanvasserIdentityMatch(u, group)
+  ).length;
+}
+
+/**
+ * Sinkronkan mirror kolom resi/status di `public.payments` dengan daftar bukti terbaru
+ * di `public.payment_uploads` untuk satu grup (Tanggal + Canvasser).
+ * - Jika masih ada >= 1 bukti: status `sudah_upload`, mirror mengikuti bukti pertama (kronologis), semua bukti ditandai `matched`.
+ * - Jika tersisa 0 bukti: status kembali ke `belum_upload` & kolom resi dikosongkan.
+ * - Jika belum ada baris Excel: bukti di `payment_uploads` diset `menunggu_excel`.
+ */
+async function syncPaymentsMirrorForGroup(group: {
+  date: string;
+  spv?: string;
+  canvasserId?: string;
+  canvasserName: string;
+}): Promise<{
+  matchedPaymentsCount: number;
+  remainingReceiptsCount: number;
+  storage: 'neon' | 'local_file';
+}> {
+  const cleanDate = group.date.trim();
+  if (!cleanDate) {
+    return {
+      matchedPaymentsCount: 0,
+      remainingReceiptsCount: 0,
+      storage: getNeonSql() ? 'neon' : 'local_file',
+    };
+  }
+
+  const sql = getNeonSql();
+  if (sql) {
+    try {
+      await ensurePaymentSchema();
+      const [uploadRows, paymentRows] = await Promise.all([
+        sql`
+          SELECT
+            id, kode, target_date, spv, canvasser_id, canvasser_name,
+            sender_name, transfer_date, catatan,
+            resi_key, resi_filename, resi_mime_type, resi_size, resi_storage,
+            match_status, matched_at, matched_count,
+            created_by, created_by_name, created_at, updated_at
+          FROM public.payment_uploads
+          WHERE target_date = ${cleanDate}::date
+          ORDER BY created_at ASC, id ASC
+        ` as Promise<Array<Record<string, unknown>>>,
+        sql`
+          SELECT id, tanggal, spv, canvasser_id, canvasser_name
+          FROM public.payments
+          WHERE tanggal = ${cleanDate}::date
+        ` as unknown as Promise<
+          Array<{
+            id: string;
+            tanggal: unknown;
+            spv: string | null;
+            canvasser_id: string | null;
+            canvasser_name: string | null;
+          }>
+        >,
+      ]);
+
+      const groupUploads = uploadRows
+        .map(mapRowToPaymentUpload)
+        .filter((u) => doesCanvasserIdentityMatch(u, group));
+
+      const groupPayments = paymentRows.filter((p) =>
+        doesCanvasserIdentityMatch(
+          {
+            canvasserId: p.canvasser_id ?? '',
+            canvasserName: p.canvasser_name ?? '',
+          },
+          group
+        )
+      );
+
+      if (groupPayments.length === 0) {
+        const matchedIds = groupUploads
+          .filter((u) => u.matchStatus === 'matched' || u.matchedCount > 0)
+          .map((u) => u.id);
+        if (matchedIds.length > 0) {
+          await sql`
+            UPDATE public.payment_uploads
+            SET
+              match_status = 'menunggu_excel',
+              matched_at = NULL,
+              matched_count = 0,
+              updated_at = NOW()
+            WHERE id = ANY(${matchedIds}::uuid[])
+          `;
+        }
+        return {
+          matchedPaymentsCount: 0,
+          remainingReceiptsCount: groupUploads.length,
+          storage: 'neon',
+        };
+      }
+
+      const paymentIds = groupPayments.map((p) => p.id);
+
+      if (groupUploads.length > 0) {
+        const primary = groupUploads[0];
+        const trimmedNote = primary.catatan.trim();
+
+        await sql`
+          UPDATE public.payments
+          SET
+            status = 'sudah_upload',
+            sender_name = ${primary.senderName},
+            transfer_date = ${primary.transferDate}::date,
+            catatan = CASE
+              WHEN COALESCE(catatan, '') = '' AND ${trimmedNote} <> '' THEN ${trimmedNote}
+              ELSE catatan
+            END,
+            resi_key = ${primary.resiKey},
+            resi_filename = ${primary.resiFilename},
+            resi_mime_type = ${primary.resiMimeType},
+            resi_size = ${primary.resiSize},
+            resi_storage = ${primary.resiStorage},
+            updated_at = NOW()
+          WHERE id = ANY(${paymentIds}::uuid[])
+        `;
+
+        const resolvedSpv =
+          normalizeSpv(group.spv) ||
+          normalizeSpv(groupPayments.find((p) => p.spv)?.spv) ||
+          groupUploads.find((u) => u.spv)?.spv ||
+          '';
+        const resolvedCanvId =
+          (group.canvasserId ?? '').trim() ||
+          (groupPayments.find((p) => p.canvasser_id)?.canvasser_id ?? '').trim() ||
+          groupUploads.find((u) => u.canvasserId)?.canvasserId ||
+          '';
+
+        const uploadIds = groupUploads.map((u) => u.id);
+        await sql`
+          UPDATE public.payment_uploads
+          SET
+            match_status = 'matched',
+            matched_at = COALESCE(matched_at, NOW()),
+            matched_count = ${groupPayments.length},
+            spv = CASE WHEN COALESCE(spv, '') = '' THEN ${resolvedSpv} ELSE spv END,
+            canvasser_id = CASE WHEN COALESCE(canvasser_id, '') = '' THEN ${resolvedCanvId} ELSE canvasser_id END,
+            updated_at = NOW()
+          WHERE id = ANY(${uploadIds}::uuid[])
+        `;
+      } else {
+        await sql`
+          UPDATE public.payments
+          SET
+            status = 'belum_upload',
+            sender_name = '',
+            transfer_date = NULL,
+            resi_key = NULL,
+            resi_filename = NULL,
+            resi_mime_type = NULL,
+            resi_size = NULL,
+            resi_storage = NULL,
+            updated_at = NOW()
+          WHERE id = ANY(${paymentIds}::uuid[])
+        `;
+      }
+
+      return {
+        matchedPaymentsCount: groupPayments.length,
+        remainingReceiptsCount: groupUploads.length,
+        storage: 'neon',
+      };
+    } catch (err) {
+      console.error('[Neon syncPaymentsMirrorForGroup fallback]', err);
+    }
+  }
+
+  // Fallback local JSON
+  const [uploads, payments] = await Promise.all([
+    readLocalPaymentUploads(),
+    readLocalPayments(),
+  ]);
+  const nowIso = new Date().toISOString();
+
+  const groupUploads = uploads
+    .filter(
+      (u) => u.targetDate === cleanDate && doesCanvasserIdentityMatch(u, group)
+    )
+    .sort((a, b) =>
+      `${a.createdAt ?? ''}-${a.id}`.localeCompare(`${b.createdAt ?? ''}-${b.id}`)
+    );
+
+  const matchingPaymentIds = new Set<string>();
+  let fallbackSpv = normalizeSpv(group.spv);
+  let fallbackCanvId = (group.canvasserId ?? '').trim();
+
+  for (const p of payments) {
+    if (p.date === cleanDate && doesCanvasserIdentityMatch(p, group)) {
+      matchingPaymentIds.add(p.id);
+      if (!fallbackSpv && p.spv) fallbackSpv = p.spv;
+      if (!fallbackCanvId && p.canvasserId) fallbackCanvId = p.canvasserId;
+    }
+  }
+
+  const groupUploadIds = new Set(groupUploads.map((u) => u.id));
+
+  if (matchingPaymentIds.size === 0) {
+    let uploadsChanged = false;
+    const nextUploads = uploads.map((u) => {
+      if (
+        groupUploadIds.has(u.id) &&
+        (u.matchStatus === 'matched' || u.matchedCount > 0)
+      ) {
+        uploadsChanged = true;
+        return {
+          ...u,
+          matchStatus: 'menunggu_excel' as const,
+          matchedAt: null,
+          matchedCount: 0,
+          updatedAt: nowIso,
+        };
+      }
+      return u;
+    });
+    if (uploadsChanged) {
+      await writeLocalPaymentUploads(nextUploads);
+    }
+    return {
+      matchedPaymentsCount: 0,
+      remainingReceiptsCount: groupUploads.length,
+      storage: 'local_file',
+    };
+  }
+
+  if (groupUploads.length > 0) {
+    const primary = groupUploads[0];
+    const nextPayments = payments.map((p) => {
+      if (!matchingPaymentIds.has(p.id)) return p;
+      return {
+        ...p,
+        status: 'sudah_upload' as const,
+        senderName: primary.senderName,
+        transferDate: primary.transferDate,
+        catatan: p.catatan || primary.catatan,
+        resiKey: primary.resiKey,
+        resiFilename: primary.resiFilename,
+        resiMimeType: primary.resiMimeType,
+        resiSize: primary.resiSize,
+        resiStorage: primary.resiStorage,
+        updatedAt: nowIso,
+      };
+    });
+    const nextUploads = uploads.map((u) => {
+      if (!groupUploadIds.has(u.id)) return u;
+      return {
+        ...u,
+        spv: u.spv || fallbackSpv,
+        canvasserId: u.canvasserId || fallbackCanvId,
+        matchStatus: 'matched' as const,
+        matchedAt: u.matchedAt ?? nowIso,
+        matchedCount: matchingPaymentIds.size,
+        updatedAt: nowIso,
+      };
+    });
+    await Promise.all([
+      writeLocalPayments(nextPayments),
+      writeLocalPaymentUploads(nextUploads),
+    ]);
+  } else {
+    const nextPayments = payments.map((p) => {
+      if (!matchingPaymentIds.has(p.id)) return p;
+      return {
+        ...p,
+        status: 'belum_upload' as const,
+        senderName: '',
+        transferDate: null,
+        resiKey: null,
+        resiFilename: null,
+        resiMimeType: null,
+        resiSize: null,
+        resiStorage: null,
+        updatedAt: nowIso,
+      };
+    });
+    await writeLocalPayments(nextPayments);
+  }
+
+  return {
+    matchedPaymentsCount: matchingPaymentIds.size,
+    remainingReceiptsCount: groupUploads.length,
+    storage: 'local_file',
+  };
+}
+
+/**
+ * Sinkronkan `payment_uploads` ketika Admin langsung menambah atau menghapus resi
+ * dari form Edit Payment tunggal (mode multi-resi: menambah bukti baru tanpa menimpa bukti lain).
  */
 async function syncPaymentUploadsForDirectReceiptChange(params: {
   groups: Array<{ date: string; spv: string; canvasserId: string; canvasserName: string }>;
@@ -1322,15 +1809,33 @@ async function syncPaymentUploadsForDirectReceiptChange(params: {
     storage: 's3' | 'local';
   } | null;
   removeResi?: boolean;
+  createdById?: string | null;
+  createdByName?: string;
 }): Promise<void> {
   if (params.groups.length === 0) return;
+
+  const uniqueGroups: Array<{
+    date: string;
+    spv: string;
+    canvasserId: string;
+    canvasserName: string;
+  }> = [];
+  for (const g of params.groups) {
+    if (
+      !uniqueGroups.some(
+        (u) => u.date === g.date && doesCanvasserIdentityMatch(u, g)
+      )
+    ) {
+      uniqueGroups.push(g);
+    }
+  }
 
   const sql = getNeonSql();
   if (sql) {
     try {
       await ensurePaymentSchema();
       const targetDates = Array.from(
-        new Set(params.groups.map((g) => g.date).filter(Boolean))
+        new Set(uniqueGroups.map((g) => g.date).filter(Boolean))
       );
       if (targetDates.length === 0) return;
 
@@ -1347,55 +1852,70 @@ async function syncPaymentUploadsForDirectReceiptChange(params: {
 
       const uploads = rows.map(mapRowToPaymentUpload);
       const matchingUploads = uploads.filter((u) =>
-        params.groups.some((g) => doesUploadMatchPaymentRow(u, g))
+        uniqueGroups.some((g) => doesUploadMatchPaymentRow(u, g))
       );
-      if (matchingUploads.length === 0) return;
 
       if (params.removeResi) {
-        const ids = matchingUploads.map((u) => u.id);
-        await sql`
-          DELETE FROM public.payment_uploads
-          WHERE id = ANY(${ids}::uuid[])
-        `;
-        const checkedKeys = new Set<string>();
-        for (const u of matchingUploads) {
-          if (u.resiKey && !checkedKeys.has(u.resiKey)) {
-            checkedKeys.add(u.resiKey);
-            await deleteReceiptIfUnusedNeon(u.resiKey, u.resiStorage);
+        if (matchingUploads.length > 0) {
+          const ids = matchingUploads.map((u) => u.id);
+          await sql`
+            DELETE FROM public.payment_uploads
+            WHERE id = ANY(${ids}::uuid[])
+          `;
+          const checkedKeys = new Set<string>();
+          for (const u of matchingUploads) {
+            if (u.resiKey && !checkedKeys.has(u.resiKey)) {
+              checkedKeys.add(u.resiKey);
+              await deleteReceiptIfUnusedNeon(u.resiKey, u.resiStorage);
+            }
           }
         }
         return;
       }
 
       if (params.resi) {
-        const ids = matchingUploads.map((u) => u.id);
+        const trimmedSender = (params.senderName ?? '').trim();
         const trimmedNote = (params.catatan ?? '').trim();
-        await sql`
-          UPDATE public.payment_uploads
-          SET
-            sender_name = COALESCE(NULLIF(${(params.senderName ?? '').trim()}, ''), sender_name),
-            transfer_date = COALESCE(${params.transferDate || null}::date, transfer_date),
-            catatan = CASE WHEN ${trimmedNote} <> '' THEN ${trimmedNote} ELSE catatan END,
-            resi_key = ${params.resi.key},
-            resi_filename = ${params.resi.filename},
-            resi_mime_type = ${params.resi.mimeType},
-            resi_size = ${params.resi.size},
-            resi_storage = ${params.resi.storage},
-            match_status = 'matched',
-            matched_at = COALESCE(matched_at, NOW()),
-            updated_at = NOW()
-          WHERE id = ANY(${ids}::uuid[])
-        `;
-        const checkedKeys = new Set<string>();
-        for (const u of matchingUploads) {
-          if (
-            u.resiKey &&
-            u.resiKey !== params.resi.key &&
-            !checkedKeys.has(u.resiKey)
-          ) {
-            checkedKeys.add(u.resiKey);
-            await deleteReceiptIfUnusedNeon(u.resiKey, u.resiStorage);
+        for (const g of uniqueGroups) {
+          const alreadyExists = matchingUploads.some(
+            (u) =>
+              doesUploadMatchPaymentRow(u, g) && u.resiKey === params.resi!.key
+          );
+          if (!alreadyExists) {
+            const stamp = Date.now().toString(36).slice(-4).toUpperCase();
+            const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
+            const kode = `UPL-${g.date.replace(/-/g, '')}-${rand}-${stamp}`;
+            await sql`
+              INSERT INTO public.payment_uploads (
+                kode, target_date, spv, canvasser_id, canvasser_name,
+                sender_name, transfer_date, catatan,
+                resi_key, resi_filename, resi_mime_type, resi_size, resi_storage,
+                match_status, matched_at, matched_count,
+                created_by, created_by_name
+              )
+              VALUES (
+                ${kode},
+                ${g.date}::date,
+                ${normalizeSpv(g.spv)},
+                ${g.canvasserId},
+                ${g.canvasserName},
+                ${trimmedSender || g.canvasserName},
+                ${params.transferDate || g.date}::date,
+                ${trimmedNote},
+                ${params.resi.key},
+                ${params.resi.filename},
+                ${params.resi.mimeType},
+                ${params.resi.size},
+                ${params.resi.storage},
+                'matched',
+                NOW(),
+                1,
+                ${params.createdById ?? null},
+                ${params.createdByName || 'Admin'}
+              )
+            `;
           }
+          await syncPaymentsMirrorForGroup(g);
         }
       }
       return;
@@ -1406,56 +1926,72 @@ async function syncPaymentUploadsForDirectReceiptChange(params: {
 
   const uploads = await readLocalPaymentUploads();
   const matching = uploads.filter((u) =>
-    params.groups.some((g) => doesUploadMatchPaymentRow(u, g))
+    uniqueGroups.some((g) => doesUploadMatchPaymentRow(u, g))
   );
-  if (matching.length === 0) return;
-
   const matchingIds = new Set(matching.map((u) => u.id));
   const localPayments = await readLocalPayments();
 
   if (params.removeResi) {
-    const remaining = uploads.filter((u) => !matchingIds.has(u.id));
-    await writeLocalPaymentUploads(remaining);
-    for (const u of matching) {
-      await deleteReceiptIfUnusedLocal(
-        localPayments,
-        u.resiKey,
-        u.resiStorage,
-        remaining
-      );
+    if (matching.length > 0) {
+      const remaining = uploads.filter((u) => !matchingIds.has(u.id));
+      await writeLocalPaymentUploads(remaining);
+      for (const u of matching) {
+        await deleteReceiptIfUnusedLocal(
+          localPayments,
+          u.resiKey,
+          u.resiStorage,
+          remaining
+        );
+      }
     }
     return;
   }
 
   if (params.resi) {
     const nowIso = new Date().toISOString();
+    const trimmedSender = (params.senderName ?? '').trim();
     const trimmedNote = (params.catatan ?? '').trim();
-    const nextUploads = uploads.map((u) => {
-      if (!matchingIds.has(u.id)) return u;
-      return {
-        ...u,
-        senderName: (params.senderName ?? '').trim() || u.senderName,
-        transferDate: params.transferDate || u.transferDate,
-        catatan: trimmedNote || u.catatan,
-        resiKey: params.resi!.key,
-        resiFilename: params.resi!.filename,
-        resiMimeType: params.resi!.mimeType,
-        resiSize: params.resi!.size,
-        resiStorage: params.resi!.storage,
-        matchStatus: 'matched' as const,
-        matchedAt: u.matchedAt ?? nowIso,
-        updatedAt: nowIso,
-      };
-    });
-    await writeLocalPaymentUploads(nextUploads);
-    for (const u of matching) {
-      if (u.resiKey && u.resiKey !== params.resi.key) {
-        await deleteReceiptIfUnusedLocal(
-          localPayments,
-          u.resiKey,
-          u.resiStorage,
-          nextUploads
-        );
+    const nextUploads = [...uploads];
+    let added = false;
+
+    for (const g of uniqueGroups) {
+      const alreadyExists = nextUploads.some(
+        (u) => doesUploadMatchPaymentRow(u, g) && u.resiKey === params.resi!.key
+      );
+      if (!alreadyExists) {
+        const stamp = Date.now().toString(36).slice(-4).toUpperCase();
+        const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
+        nextUploads.push({
+          id: crypto.randomUUID(),
+          kode: `UPL-${g.date.replace(/-/g, '')}-${rand}-${stamp}`,
+          targetDate: g.date,
+          spv: normalizeSpv(g.spv),
+          canvasserId: g.canvasserId,
+          canvasserName: g.canvasserName,
+          senderName: trimmedSender || g.canvasserName,
+          transferDate: params.transferDate || g.date,
+          catatan: trimmedNote,
+          resiKey: params.resi.key,
+          resiFilename: params.resi.filename,
+          resiMimeType: params.resi.mimeType,
+          resiSize: params.resi.size,
+          resiStorage: params.resi.storage,
+          matchStatus: 'matched',
+          matchedAt: nowIso,
+          matchedCount: 1,
+          createdById: params.createdById ?? null,
+          createdByName: params.createdByName || 'Admin',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+        added = true;
+      }
+    }
+
+    if (added) {
+      await writeLocalPaymentUploads(nextUploads);
+      for (const g of uniqueGroups) {
+        await syncPaymentsMirrorForGroup(g);
       }
     }
   }
@@ -1501,19 +2037,63 @@ export async function savePaymentUpload(
     canvasserName: input.canvasserName,
   });
 
+  if (!input.id) {
+    if (!input.resi) {
+      throw new Error('Foto / file bukti payment wajib diunggah.');
+    }
+    const existingCount = await countReceiptsForGroup({
+      targetDate: cleanTargetDate,
+      canvasserId: resolvedIdentity.canvasserId,
+      canvasserName: resolvedIdentity.canvasserName,
+    });
+    if (existingCount >= MAX_RECEIPTS_PER_PAYMENT_GROUP) {
+      throw new Error(
+        `Maksimal ${MAX_RECEIPTS_PER_PAYMENT_GROUP} bukti transfer per tagihan harian (saat ini sudah ada ${existingCount} bukti).`
+      );
+    }
+  }
+
   const sql = getNeonSql();
 
   if (sql) {
     try {
       await ensurePaymentSchema();
       let savedUpload: PaymentUploadRecord | null = null;
-      let replacedExistingPending = false;
+      let previousGroup: {
+        date: string;
+        spv: string;
+        canvasserId: string;
+        canvasserName: string;
+      } | null = null;
       const oldReceipts = new Map<string, 's3' | 'local'>();
 
       if (input.id) {
         const existing = await getPaymentUploadById(input.id);
         if (!existing) {
           throw new Error('Data upload bukti payment tidak ditemukan.');
+        }
+
+        previousGroup = {
+          date: existing.targetDate,
+          spv: existing.spv,
+          canvasserId: existing.canvasserId,
+          canvasserName: existing.canvasserName,
+        };
+
+        const isMovingGroup =
+          existing.targetDate !== cleanTargetDate ||
+          !doesCanvasserIdentityMatch(existing, resolvedIdentity);
+        if (isMovingGroup) {
+          const targetCount = await countReceiptsForGroup({
+            targetDate: cleanTargetDate,
+            canvasserId: resolvedIdentity.canvasserId,
+            canvasserName: resolvedIdentity.canvasserName,
+          });
+          if (targetCount >= MAX_RECEIPTS_PER_PAYMENT_GROUP) {
+            throw new Error(
+              `Maksimal ${MAX_RECEIPTS_PER_PAYMENT_GROUP} bukti transfer per tagihan harian.`
+            );
+          }
         }
 
         const nextResiKey = input.resi?.key ?? existing.resiKey;
@@ -1558,195 +2138,64 @@ export async function savePaymentUpload(
           savedUpload = mapRowToPaymentUpload(rows[0]);
         }
       } else {
-        if (!input.resi) {
-          throw new Error('Foto / file bukti payment wajib diunggah.');
-        }
+        const stamp = Date.now().toString(36).slice(-4).toUpperCase();
+        const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
+        const kode = `UPL-${cleanTargetDate.replace(/-/g, '')}-${rand}-${stamp}`;
 
-        // Cek apakah sudah ada pre-upload menunggu_excel untuk tanggal & canvasser yang sama
-        const sameDateRows = (await sql`
-          SELECT
+        const rows = (await sql`
+          INSERT INTO public.payment_uploads (
+            kode, target_date, spv, canvasser_id, canvasser_name,
+            sender_name, transfer_date, catatan,
+            resi_key, resi_filename, resi_mime_type, resi_size, resi_storage,
+            match_status, created_by, created_by_name
+          )
+          VALUES (
+            ${kode},
+            ${cleanTargetDate}::date,
+            ${resolvedIdentity.spv},
+            ${resolvedIdentity.canvasserId},
+            ${resolvedIdentity.canvasserName},
+            ${cleanSenderName},
+            ${cleanTransferDate}::date,
+            ${cleanCatatan},
+            ${input.resi!.key},
+            ${input.resi!.filename},
+            ${input.resi!.mimeType},
+            ${input.resi!.size},
+            ${input.resi!.storage},
+            'menunggu_excel',
+            ${input.createdById ?? null},
+            ${input.createdByName || 'User'}
+          )
+          RETURNING
             id, kode, target_date, spv, canvasser_id, canvasser_name,
             sender_name, transfer_date, catatan,
             resi_key, resi_filename, resi_mime_type, resi_size, resi_storage,
             match_status, matched_at, matched_count,
             created_by, created_by_name, created_at, updated_at
-          FROM public.payment_uploads
-          WHERE target_date = ${cleanTargetDate}::date
-            AND match_status = 'menunggu_excel'
-          ORDER BY updated_at DESC
         `) as Array<Record<string, unknown>>;
-
-        const existingPending = sameDateRows
-          .map(mapRowToPaymentUpload)
-          .find((u) =>
-            doesCanvasserIdentityMatch(u, resolvedIdentity)
-          );
-
-        if (existingPending) {
-          replacedExistingPending = true;
-          if (
-            existingPending.resiKey &&
-            existingPending.resiKey !== input.resi.key
-          ) {
-            oldReceipts.set(
-              existingPending.resiKey,
-              existingPending.resiStorage
-            );
-          }
-          const rows = (await sql`
-            UPDATE public.payment_uploads
-            SET
-              spv = ${resolvedIdentity.spv || existingPending.spv},
-              canvasser_id = ${resolvedIdentity.canvasserId || existingPending.canvasserId},
-              canvasser_name = ${resolvedIdentity.canvasserName},
-              sender_name = ${cleanSenderName},
-              transfer_date = ${cleanTransferDate}::date,
-              catatan = ${cleanCatatan},
-              resi_key = ${input.resi.key},
-              resi_filename = ${input.resi.filename},
-              resi_mime_type = ${input.resi.mimeType},
-              resi_size = ${input.resi.size},
-              resi_storage = ${input.resi.storage},
-              updated_at = NOW()
-            WHERE id = ${existingPending.id}::uuid
-            RETURNING
-              id, kode, target_date, spv, canvasser_id, canvasser_name,
-              sender_name, transfer_date, catatan,
-              resi_key, resi_filename, resi_mime_type, resi_size, resi_storage,
-              match_status, matched_at, matched_count,
-              created_by, created_by_name, created_at, updated_at
-          `) as Array<Record<string, unknown>>;
-          if (rows[0]) savedUpload = mapRowToPaymentUpload(rows[0]);
-        } else {
-          const stamp = Date.now().toString(36).slice(-4).toUpperCase();
-          const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
-          const kode = `UPL-${cleanTargetDate.replace(/-/g, '')}-${rand}-${stamp}`;
-
-          const rows = (await sql`
-            INSERT INTO public.payment_uploads (
-              kode, target_date, spv, canvasser_id, canvasser_name,
-              sender_name, transfer_date, catatan,
-              resi_key, resi_filename, resi_mime_type, resi_size, resi_storage,
-              match_status, created_by, created_by_name
-            )
-            VALUES (
-              ${kode},
-              ${cleanTargetDate}::date,
-              ${resolvedIdentity.spv},
-              ${resolvedIdentity.canvasserId},
-              ${resolvedIdentity.canvasserName},
-              ${cleanSenderName},
-              ${cleanTransferDate}::date,
-              ${cleanCatatan},
-              ${input.resi.key},
-              ${input.resi.filename},
-              ${input.resi.mimeType},
-              ${input.resi.size},
-              ${input.resi.storage},
-              'menunggu_excel',
-              ${input.createdById ?? null},
-              ${input.createdByName || 'User'}
-            )
-            RETURNING
-              id, kode, target_date, spv, canvasser_id, canvasser_name,
-              sender_name, transfer_date, catatan,
-              resi_key, resi_filename, resi_mime_type, resi_size, resi_storage,
-              match_status, matched_at, matched_count,
-              created_by, created_by_name, created_at, updated_at
-          `) as Array<Record<string, unknown>>;
-          if (rows[0]) savedUpload = mapRowToPaymentUpload(rows[0]);
-        }
+        if (rows[0]) savedUpload = mapRowToPaymentUpload(rows[0]);
       }
 
       if (savedUpload) {
-        // Cek apakah data Excel untuk tanggal + canvasser ini SUDAH ada di public.payments -> langsung match!
-        const candidatePayments = (await sql`
-          SELECT id, tanggal, spv, canvasser_id, canvasser_name, resi_key, resi_storage
-          FROM public.payments
-          WHERE tanggal = ${savedUpload.targetDate}::date
-        `) as Array<{
-          id: string;
-          tanggal: unknown;
-          spv: string | null;
-          canvasser_id: string | null;
-          canvasser_name: string | null;
-          resi_key: string | null;
-          resi_storage: 's3' | 'local' | null;
-        }>;
-
-        const matchedPayments = candidatePayments.filter((p) =>
-          doesUploadMatchPaymentRow(savedUpload!, {
-            date: normalizeDateString(p.tanggal),
-            canvasserId: p.canvasser_id ?? '',
-            canvasserName: p.canvasser_name ?? '',
-          })
-        );
-
-        let matchedImmediately = false;
-        let matchedCount = 0;
-
-        if (matchedPayments.length > 0) {
-          const targetIds = matchedPayments.map((p) => p.id);
-          for (const p of matchedPayments) {
-            if (p.resi_key && p.resi_key !== savedUpload.resiKey) {
-              oldReceipts.set(
-                p.resi_key,
-                p.resi_storage === 'local' ? 'local' : 's3'
-              );
-            }
-          }
-
-          await sql`
-            UPDATE public.payments
-            SET
-              status = 'sudah_upload',
-              sender_name = ${savedUpload.senderName},
-              transfer_date = ${savedUpload.transferDate}::date,
-              catatan = CASE
-                WHEN ${savedUpload.catatan} <> '' THEN ${savedUpload.catatan}
-                ELSE catatan
-              END,
-              resi_key = ${savedUpload.resiKey},
-              resi_filename = ${savedUpload.resiFilename},
-              resi_mime_type = ${savedUpload.resiMimeType},
-              resi_size = ${savedUpload.resiSize},
-              resi_storage = ${savedUpload.resiStorage},
-              updated_at = NOW()
-            WHERE id = ANY(${targetIds}::uuid[])
-          `;
-
-          const resolvedSpv =
-            savedUpload.spv ||
-            normalizeSpv(matchedPayments.find((p) => p.spv)?.spv) ||
-            '';
-          const resolvedCanvId =
-            savedUpload.canvasserId ||
-            (matchedPayments.find((p) => p.canvasser_id)?.canvasser_id ?? '').trim();
-
-          const updatedRows = (await sql`
-            UPDATE public.payment_uploads
-            SET
-              match_status = 'matched',
-              matched_at = NOW(),
-              matched_count = ${matchedPayments.length},
-              spv = ${resolvedSpv},
-              canvasser_id = ${resolvedCanvId},
-              updated_at = NOW()
-            WHERE id = ${savedUpload.id}::uuid
-            RETURNING
-              id, kode, target_date, spv, canvasser_id, canvasser_name,
-              sender_name, transfer_date, catatan,
-              resi_key, resi_filename, resi_mime_type, resi_size, resi_storage,
-              match_status, matched_at, matched_count,
-              created_by, created_by_name, created_at, updated_at
-          `) as Array<Record<string, unknown>>;
-
-          if (updatedRows[0]) {
-            savedUpload = mapRowToPaymentUpload(updatedRows[0]);
-          }
-          matchedImmediately = true;
-          matchedCount = matchedPayments.length;
+        // Sinkronkan grup baru (dan grup lama jika tanggal/canvasser berubah)
+        if (
+          previousGroup &&
+          (previousGroup.date !== savedUpload.targetDate ||
+            !doesCanvasserIdentityMatch(previousGroup, savedUpload))
+        ) {
+          await syncPaymentsMirrorForGroup(previousGroup);
         }
+
+        const mirrorRes = await syncPaymentsMirrorForGroup({
+          date: savedUpload.targetDate,
+          spv: savedUpload.spv,
+          canvasserId: savedUpload.canvasserId,
+          canvasserName: savedUpload.canvasserName,
+        });
+
+        const refreshed = await getPaymentUploadById(savedUpload.id);
+        if (refreshed) savedUpload = refreshed;
 
         for (const [oldKey, oldStorage] of oldReceipts.entries()) {
           await deleteReceiptIfUnusedNeon(oldKey, oldStorage);
@@ -1754,9 +2203,9 @@ export async function savePaymentUpload(
 
         return {
           upload: savedUpload,
-          matchedImmediately,
-          matchedCount,
-          replacedExistingPending,
+          matchedImmediately: mirrorRes.matchedPaymentsCount > 0,
+          matchedCount: mirrorRes.matchedPaymentsCount,
+          replacedExistingPending: false,
           storage: 'neon',
         };
       }
@@ -1764,7 +2213,8 @@ export async function savePaymentUpload(
       if (
         err instanceof Error &&
         (err.message.includes('wajib diunggah') ||
-          err.message.includes('tidak ditemukan'))
+          err.message.includes('tidak ditemukan') ||
+          err.message.includes('Maksimal'))
       ) {
         throw err;
       }
@@ -1773,15 +2223,17 @@ export async function savePaymentUpload(
   }
 
   // Fallback local JSON persistence
-  const [uploads, payments] = await Promise.all([
-    readLocalPaymentUploads(),
-    readLocalPayments(),
-  ]);
+  const uploads = await readLocalPaymentUploads();
   const nowIso = new Date().toISOString();
   const oldReceipts = new Map<string, 's3' | 'local'>();
-  let replacedExistingPending = false;
+  let previousGroup: {
+    date: string;
+    spv: string;
+    canvasserId: string;
+    canvasserName: string;
+  } | null = null;
   let savedUpload: PaymentUploadRecord;
-  let nextUploads = [...uploads];
+  const nextUploads = [...uploads];
 
   if (input.id) {
     const idx = nextUploads.findIndex((u) => u.id === input.id);
@@ -1789,6 +2241,12 @@ export async function savePaymentUpload(
       throw new Error('Data upload bukti payment tidak ditemukan.');
     }
     const existing = nextUploads[idx];
+    previousGroup = {
+      date: existing.targetDate,
+      spv: existing.spv,
+      canvasserId: existing.canvasserId,
+      canvasserName: existing.canvasserName,
+    };
     if (input.resi && existing.resiKey && existing.resiKey !== input.resi.key) {
       oldReceipts.set(existing.resiKey, existing.resiStorage);
     }
@@ -1813,146 +2271,81 @@ export async function savePaymentUpload(
     };
     nextUploads[idx] = savedUpload;
   } else {
-    if (!input.resi) {
-      throw new Error('Foto / file bukti payment wajib diunggah.');
-    }
-    const existingIdx = nextUploads.findIndex(
-      (u) =>
-        u.matchStatus === 'menunggu_excel' &&
-        u.targetDate === cleanTargetDate &&
-        doesCanvasserIdentityMatch(u, resolvedIdentity)
-    );
-    if (existingIdx !== -1) {
-      replacedExistingPending = true;
-      const prev = nextUploads[existingIdx];
-      if (prev.resiKey && prev.resiKey !== input.resi.key) {
-        oldReceipts.set(prev.resiKey, prev.resiStorage);
-      }
-      savedUpload = {
-        ...prev,
-        spv: resolvedIdentity.spv || prev.spv,
-        canvasserId: resolvedIdentity.canvasserId || prev.canvasserId,
-        canvasserName: resolvedIdentity.canvasserName,
-        senderName: cleanSenderName,
-        transferDate: cleanTransferDate,
-        catatan: cleanCatatan,
-        resiKey: input.resi.key,
-        resiFilename: input.resi.filename,
-        resiMimeType: input.resi.mimeType,
-        resiSize: input.resi.size,
-        resiStorage: input.resi.storage,
-        updatedAt: nowIso,
-      };
-      nextUploads[existingIdx] = savedUpload;
-    } else {
-      const stamp = Date.now().toString(36).slice(-4).toUpperCase();
-      savedUpload = {
-        id: crypto.randomUUID(),
-        kode: `UPL-${cleanTargetDate.replace(/-/g, '')}-${String(
-          nextUploads.length + 1
-        ).padStart(3, '0')}-${stamp}`,
-        targetDate: cleanTargetDate,
-        spv: resolvedIdentity.spv,
-        canvasserId: resolvedIdentity.canvasserId,
-        canvasserName: resolvedIdentity.canvasserName,
-        senderName: cleanSenderName,
-        transferDate: cleanTransferDate,
-        catatan: cleanCatatan,
-        resiKey: input.resi.key,
-        resiFilename: input.resi.filename,
-        resiMimeType: input.resi.mimeType,
-        resiSize: input.resi.size,
-        resiStorage: input.resi.storage,
-        matchStatus: 'menunggu_excel',
-        matchedAt: null,
-        matchedCount: 0,
-        createdById: input.createdById ?? null,
-        createdByName: input.createdByName || 'User',
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      };
-      nextUploads.unshift(savedUpload);
-    }
-  }
-
-  let matchedImmediately = false;
-  let matchedCount = 0;
-  let nextPayments = payments;
-
-  const matchedPaymentIndices: number[] = [];
-  for (let i = 0; i < payments.length; i++) {
-    if (doesUploadMatchPaymentRow(savedUpload, payments[i])) {
-      matchedPaymentIndices.push(i);
-    }
-  }
-
-  if (matchedPaymentIndices.length > 0) {
-    matchedImmediately = true;
-    matchedCount = matchedPaymentIndices.length;
-    nextPayments = [...payments];
-    let resolvedSpv = savedUpload.spv;
-    let resolvedCanvId = savedUpload.canvasserId;
-
-    for (const idx of matchedPaymentIndices) {
-      const p = nextPayments[idx];
-      if (!resolvedSpv && p.spv) resolvedSpv = p.spv;
-      if (!resolvedCanvId && p.canvasserId) resolvedCanvId = p.canvasserId;
-      if (p.resiKey && p.resiKey !== savedUpload.resiKey) {
-        oldReceipts.set(p.resiKey, p.resiStorage === 'local' ? 'local' : 's3');
-      }
-      nextPayments[idx] = {
-        ...p,
-        status: 'sudah_upload',
-        senderName: savedUpload.senderName,
-        transferDate: savedUpload.transferDate,
-        catatan: savedUpload.catatan || p.catatan,
-        resiKey: savedUpload.resiKey,
-        resiFilename: savedUpload.resiFilename,
-        resiMimeType: savedUpload.resiMimeType,
-        resiSize: savedUpload.resiSize,
-        resiStorage: savedUpload.resiStorage,
-        updatedAt: nowIso,
-      };
-    }
-
+    const stamp = Date.now().toString(36).slice(-4).toUpperCase();
+    const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
     savedUpload = {
-      ...savedUpload,
-      spv: resolvedSpv,
-      canvasserId: resolvedCanvId,
-      matchStatus: 'matched',
-      matchedAt: nowIso,
-      matchedCount,
+      id: crypto.randomUUID(),
+      kode: `UPL-${cleanTargetDate.replace(/-/g, '')}-${rand}-${stamp}`,
+      targetDate: cleanTargetDate,
+      spv: resolvedIdentity.spv,
+      canvasserId: resolvedIdentity.canvasserId,
+      canvasserName: resolvedIdentity.canvasserName,
+      senderName: cleanSenderName,
+      transferDate: cleanTransferDate,
+      catatan: cleanCatatan,
+      resiKey: input.resi!.key,
+      resiFilename: input.resi!.filename,
+      resiMimeType: input.resi!.mimeType,
+      resiSize: input.resi!.size,
+      resiStorage: input.resi!.storage,
+      matchStatus: 'menunggu_excel',
+      matchedAt: null,
+      matchedCount: 0,
+      createdById: input.createdById ?? null,
+      createdByName: input.createdByName || 'User',
+      createdAt: nowIso,
       updatedAt: nowIso,
     };
-    nextUploads = nextUploads.map((u) =>
-      u.id === savedUpload.id ? savedUpload : u
-    );
-    await writeLocalPayments(nextPayments);
+    nextUploads.push(savedUpload);
   }
 
   await writeLocalPaymentUploads(nextUploads);
 
+  if (
+    previousGroup &&
+    (previousGroup.date !== savedUpload.targetDate ||
+      !doesCanvasserIdentityMatch(previousGroup, savedUpload))
+  ) {
+    await syncPaymentsMirrorForGroup(previousGroup);
+  }
+
+  const mirrorRes = await syncPaymentsMirrorForGroup({
+    date: savedUpload.targetDate,
+    spv: savedUpload.spv,
+    canvasserId: savedUpload.canvasserId,
+    canvasserName: savedUpload.canvasserName,
+  });
+
+  const refreshed = await getPaymentUploadById(savedUpload.id);
+  if (refreshed) savedUpload = refreshed;
+
+  const latestPayments = await readLocalPayments();
+  const latestUploads = await readLocalPaymentUploads();
   for (const [oldKey, oldStorage] of oldReceipts.entries()) {
     await deleteReceiptIfUnusedLocal(
-      nextPayments,
+      latestPayments,
       oldKey,
       oldStorage,
-      nextUploads
+      latestUploads
     );
   }
 
   return {
     upload: savedUpload,
-    matchedImmediately,
-    matchedCount,
-    replacedExistingPending,
+    matchedImmediately: mirrorRes.matchedPaymentsCount > 0,
+    matchedCount: mirrorRes.matchedPaymentsCount,
+    replacedExistingPending: false,
     storage: 'local_file',
   };
 }
 
 export async function deletePaymentUpload(
   id: string
-): Promise<{ deleted: boolean; storage: 'neon' | 'local_file' }> {
+): Promise<{
+  deleted: boolean;
+  remainingReceiptsCount: number;
+  storage: 'neon' | 'local_file';
+}> {
   const cleanId = id.trim();
   const existing = await getPaymentUploadById(cleanId);
   const sql = getNeonSql();
@@ -1964,32 +2357,60 @@ export async function deletePaymentUpload(
         DELETE FROM public.payment_uploads
         WHERE id = ${cleanId}::uuid
       `;
+      let remainingReceiptsCount = 0;
+      if (existing) {
+        const mirrorRes = await syncPaymentsMirrorForGroup({
+          date: existing.targetDate,
+          spv: existing.spv,
+          canvasserId: existing.canvasserId,
+          canvasserName: existing.canvasserName,
+        });
+        remainingReceiptsCount = mirrorRes.remainingReceiptsCount;
+      }
       if (existing?.resiKey) {
         await deleteReceiptIfUnusedNeon(existing.resiKey, existing.resiStorage);
       }
-      return { deleted: Boolean(existing), storage: 'neon' };
+      return {
+        deleted: Boolean(existing),
+        remainingReceiptsCount,
+        storage: 'neon',
+      };
     } catch (err) {
       console.error('[Neon deletePaymentUpload fallback]', err);
     }
   }
 
-  const [uploads, payments] = await Promise.all([
-    readLocalPaymentUploads(),
-    readLocalPayments(),
-  ]);
+  const uploads = await readLocalPaymentUploads();
   const next = uploads.filter((u) => u.id !== cleanId);
   await writeLocalPaymentUploads(next);
 
+  let remainingReceiptsCount = 0;
+  if (existing) {
+    const mirrorRes = await syncPaymentsMirrorForGroup({
+      date: existing.targetDate,
+      spv: existing.spv,
+      canvasserId: existing.canvasserId,
+      canvasserName: existing.canvasserName,
+    });
+    remainingReceiptsCount = mirrorRes.remainingReceiptsCount;
+  }
+
+  const latestPayments = await readLocalPayments();
+  const latestUploads = await readLocalPaymentUploads();
   if (existing?.resiKey) {
     await deleteReceiptIfUnusedLocal(
-      payments,
+      latestPayments,
       existing.resiKey,
       existing.resiStorage,
-      next
+      latestUploads
     );
   }
 
-  return { deleted: next.length < uploads.length, storage: 'local_file' };
+  return {
+    deleted: next.length < uploads.length,
+    remainingReceiptsCount,
+    storage: 'local_file',
+  };
 }
 
 export interface SavePaymentInput {
@@ -2527,163 +2948,295 @@ export async function savePayment(input: SavePaymentInput): Promise<{
   return { record: finalCreated, storage: 'local_file' };
 }
 
+export interface UploadedReceiptPayload {
+  key: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  storage: 's3' | 'local';
+}
+
+export interface GroupReceiptAppendItem {
+  resi: UploadedReceiptPayload;
+  senderName?: string;
+  transferDate?: string | null;
+  catatan?: string;
+}
+
 export interface ApplyGroupReceiptInput {
   ids: string[];
   senderName?: string;
   transferDate?: string | null;
   catatan?: string;
-  resi?: {
-    key: string;
-    filename: string;
-    mimeType: string;
-    size: number;
-    storage: 's3' | 'local';
-  } | null;
+  resi?: UploadedReceiptPayload | null;
+  receipts?: GroupReceiptAppendItem[];
   removeResi?: boolean;
+  removeReceiptId?: string;
+  createdById?: string | null;
+  createdByName?: string;
 }
 
 export async function applyReceiptToPayments(
   input: ApplyGroupReceiptInput
 ): Promise<{
   records: PaymentRecord[];
+  addedCount: number;
   storage: 'neon' | 'local_file';
 }> {
   const uniqueIds = Array.from(
     new Set(input.ids.map((v) => v.trim()).filter(Boolean))
   );
   if (uniqueIds.length === 0) {
-    return { records: [], storage: getNeonSql() ? 'neon' : 'local_file' };
+    return {
+      records: [],
+      addedCount: 0,
+      storage: getNeonSql() ? 'neon' : 'local_file',
+    };
+  }
+
+  const existing = await getPaymentsByIds(uniqueIds);
+  if (existing.length === 0) {
+    return {
+      records: [],
+      addedCount: 0,
+      storage: getNeonSql() ? 'neon' : 'local_file',
+    };
   }
 
   const sql = getNeonSql();
-  const nextStatus: PaymentStatus = input.resi
-    ? 'sudah_upload'
-    : 'belum_upload';
-  const nextSenderName = input.removeResi
-    ? ''
-    : (input.senderName ?? '').trim();
-  const nextTransferDate = input.removeResi
-    ? null
-    : input.transferDate || null;
-  const trimmedNote = (input.catatan ?? '').trim();
 
-  if (sql) {
-    try {
-      await ensurePaymentSchema();
-      const existing = await getPaymentsByIds(uniqueIds);
-      const oldReceipts = new Map<string, 's3' | 'local' | null>();
-      for (const rec of existing) {
-        if (rec.resiKey && rec.resiKey !== input.resi?.key) {
-          oldReceipts.set(rec.resiKey, rec.resiStorage);
-        }
-      }
-
-      const rows = (await sql`
-        UPDATE public.payments
-        SET
-          status = ${nextStatus},
-          sender_name = ${nextSenderName},
-          transfer_date = ${nextTransferDate}::date,
-          catatan = CASE
-            WHEN ${trimmedNote} <> '' THEN ${trimmedNote}
-            ELSE catatan
-          END,
-          resi_key = ${input.resi?.key ?? null},
-          resi_filename = ${input.resi?.filename ?? null},
-          resi_mime_type = ${input.resi?.mimeType ?? null},
-          resi_size = ${input.resi?.size ?? null},
-          resi_storage = ${input.resi?.storage ?? null},
-          updated_at = NOW()
-        WHERE id = ANY(${uniqueIds}::uuid[])
-        RETURNING
-          id, kode, row_no, tanggal, spv, canvasser_id, canvasser_name,
-          product_id, product_name, total_product,
-          metode, nominal, status, sender_name, transfer_date, catatan, import_key,
-          source_file_id, source_file_name,
-          resi_key, resi_filename, resi_mime_type, resi_size, resi_storage,
-          created_by_name, created_at, updated_at
-      `) as Array<Record<string, unknown>>;
-
-      const updatedNeonRecords = rows.map(mapRowToPayment);
-
-      await syncPaymentUploadsForDirectReceiptChange({
-        groups: updatedNeonRecords.map((r) => ({
-          date: r.date,
-          spv: r.spv,
-          canvasserId: r.canvasserId,
-          canvasserName: r.canvasserName,
-        })),
-        senderName: nextSenderName,
-        transferDate: nextTransferDate,
-        catatan: trimmedNote,
-        resi: input.resi,
-        removeResi: input.removeResi,
-      });
-
-      for (const [oldKey, oldStorage] of oldReceipts.entries()) {
-        await deleteReceiptIfUnusedNeon(oldKey, oldStorage);
-      }
-
-      return {
-        records: updatedNeonRecords,
-        storage: 'neon',
-      };
-    } catch (err) {
-      console.error('[Neon applyReceiptToPayments fallback]', err);
-    }
-  }
-
-  const allRecords = await readLocalPayments();
-  const idSet = new Set(uniqueIds);
-  const oldReceipts = new Map<string, 's3' | 'local' | null>();
-  const nowIso = new Date().toISOString();
-  const updatedRecords: PaymentRecord[] = [];
-
-  const nextAll = allRecords.map((rec) => {
-    if (!idSet.has(rec.id)) return rec;
-    if (rec.resiKey && rec.resiKey !== input.resi?.key) {
-      oldReceipts.set(rec.resiKey, rec.resiStorage);
-    }
-    const updated: PaymentRecord = {
-      ...rec,
-      status: nextStatus,
-      senderName: nextSenderName,
-      transferDate: nextTransferDate,
-      catatan: trimmedNote || rec.catatan,
-      resiKey: input.resi?.key ?? null,
-      resiFilename: input.resi?.filename ?? null,
-      resiMimeType: input.resi?.mimeType ?? null,
-      resiSize: input.resi?.size ?? null,
-      resiStorage: input.resi?.storage ?? null,
-      updatedAt: nowIso,
+  // 1. Mode hapus 1 bukti spesifik berdasarkan receiptId (payment_uploads.id)
+  if (input.removeReceiptId?.trim()) {
+    const delRes = await deletePaymentUpload(input.removeReceiptId.trim());
+    const refreshed = await getPaymentsByIds(uniqueIds);
+    const primary = refreshed[0] ?? existing[0];
+    const matchedUploads = primary
+      ? (
+          await listPaymentUploads({
+            date: primary.date,
+            matchStatus: 'matched',
+          })
+        ).uploads
+      : [];
+    return {
+      records: attachReceiptsToPaymentRecords(refreshed, matchedUploads),
+      addedCount: 0,
+      storage: delRes.storage,
     };
-    updatedRecords.push(updated);
-    return updated;
-  });
-
-  await writeLocalPayments(nextAll);
-
-  await syncPaymentUploadsForDirectReceiptChange({
-    groups: updatedRecords.map((r) => ({
-      date: r.date,
-      spv: r.spv,
-      canvasserId: r.canvasserId,
-      canvasserName: r.canvasserName,
-    })),
-    senderName: nextSenderName,
-    transferDate: nextTransferDate,
-    catatan: trimmedNote,
-    resi: input.resi,
-    removeResi: input.removeResi,
-  });
-
-  for (const [oldKey, oldStorage] of oldReceipts.entries()) {
-    await deleteReceiptIfUnusedLocal(nextAll, oldKey, oldStorage);
   }
+
+  // 2. Mode hapus SEMUA bukti pada grup tagihan (khusus Admin)
+  if (input.removeResi) {
+    const oldReceipts = new Map<string, 's3' | 'local' | null>();
+    for (const rec of existing) {
+      if (rec.resiKey) {
+        oldReceipts.set(rec.resiKey, rec.resiStorage);
+      }
+    }
+
+    if (sql) {
+      try {
+        await ensurePaymentSchema();
+        const rows = (await sql`
+          UPDATE public.payments
+          SET
+            status = 'belum_upload',
+            sender_name = '',
+            transfer_date = NULL,
+            resi_key = NULL,
+            resi_filename = NULL,
+            resi_mime_type = NULL,
+            resi_size = NULL,
+            resi_storage = NULL,
+            updated_at = NOW()
+          WHERE id = ANY(${uniqueIds}::uuid[])
+          RETURNING
+            id, kode, row_no, tanggal, spv, canvasser_id, canvasser_name,
+            product_id, product_name, total_product,
+            metode, nominal, status, sender_name, transfer_date, catatan, import_key,
+            source_file_id, source_file_name,
+            resi_key, resi_filename, resi_mime_type, resi_size, resi_storage,
+            created_by_name, created_at, updated_at
+        `) as Array<Record<string, unknown>>;
+
+        const updatedNeonRecords = rows.map(mapRowToPayment);
+
+        await syncPaymentUploadsForDirectReceiptChange({
+          groups: updatedNeonRecords.map((r) => ({
+            date: r.date,
+            spv: r.spv,
+            canvasserId: r.canvasserId,
+            canvasserName: r.canvasserName,
+          })),
+          removeResi: true,
+        });
+
+        for (const [oldKey, oldStorage] of oldReceipts.entries()) {
+          await deleteReceiptIfUnusedNeon(oldKey, oldStorage);
+        }
+
+        return {
+          records: updatedNeonRecords.map((r) => ({ ...r, receipts: [] })),
+          addedCount: 0,
+          storage: 'neon',
+        };
+      } catch (err) {
+        console.error('[Neon applyReceiptToPayments removeResi fallback]', err);
+      }
+    }
+
+    const allRecords = await readLocalPayments();
+    const idSet = new Set(uniqueIds);
+    const nowIso = new Date().toISOString();
+    const updatedRecords: PaymentRecord[] = [];
+    const nextAll = allRecords.map((rec) => {
+      if (!idSet.has(rec.id)) return rec;
+      const updated: PaymentRecord = {
+        ...rec,
+        status: 'belum_upload',
+        senderName: '',
+        transferDate: null,
+        resiKey: null,
+        resiFilename: null,
+        resiMimeType: null,
+        resiSize: null,
+        resiStorage: null,
+        receipts: [],
+        updatedAt: nowIso,
+      };
+      updatedRecords.push(updated);
+      return updated;
+    });
+
+    await writeLocalPayments(nextAll);
+    await syncPaymentUploadsForDirectReceiptChange({
+      groups: updatedRecords.map((r) => ({
+        date: r.date,
+        spv: r.spv,
+        canvasserId: r.canvasserId,
+        canvasserName: r.canvasserName,
+      })),
+      removeResi: true,
+    });
+    for (const [oldKey, oldStorage] of oldReceipts.entries()) {
+      await deleteReceiptIfUnusedLocal(nextAll, oldKey, oldStorage);
+    }
+
+    return {
+      records: updatedRecords,
+      addedCount: 0,
+      storage: 'local_file',
+    };
+  }
+
+  // 3. Mode Tambah (Append) 1 atau banyak bukti transfer baru tanpa menimpa bukti lama
+  const incomingItems: GroupReceiptAppendItem[] =
+    input.receipts && input.receipts.length > 0
+      ? input.receipts
+      : input.resi
+      ? [
+          {
+            resi: input.resi,
+            senderName: input.senderName,
+            transferDate: input.transferDate,
+            catatan: input.catatan,
+          },
+        ]
+      : [];
+
+  if (incomingItems.length === 0) {
+    return {
+      records: existing,
+      addedCount: 0,
+      storage: sql ? 'neon' : 'local_file',
+    };
+  }
+
+  const primary = existing[0];
+  const resolvedSpv = existing.find((r) => r.spv)?.spv ?? primary.spv;
+  const resolvedCanvId =
+    existing.find((r) => r.canvasserId)?.canvasserId ?? primary.canvasserId;
+
+  // Pastikan di mode local JSON bukti lama yang belum ada di payment_uploads ikut terbawa
+  if (!sql && primary.resiKey) {
+    const localUploads = await readLocalPaymentUploads();
+    const alreadyInUploads = localUploads.some(
+      (u) => u.targetDate === primary.date && u.resiKey === primary.resiKey
+    );
+    if (!alreadyInUploads) {
+      await syncPaymentUploadsForDirectReceiptChange({
+        groups: [
+          {
+            date: primary.date,
+            spv: resolvedSpv,
+            canvasserId: resolvedCanvId,
+            canvasserName: primary.canvasserName,
+          },
+        ],
+        senderName: primary.senderName || primary.canvasserName,
+        transferDate: primary.transferDate || primary.date,
+        catatan: primary.catatan,
+        resi: {
+          key: primary.resiKey,
+          filename: primary.resiFilename || 'resi',
+          mimeType: primary.resiMimeType || 'application/octet-stream',
+          size: primary.resiSize ?? 0,
+          storage: primary.resiStorage === 'local' ? 'local' : 's3',
+        },
+        createdByName: primary.createdByName || 'Admin',
+      });
+    }
+  }
+
+  const existingCount = await countReceiptsForGroup({
+    targetDate: primary.date,
+    canvasserId: resolvedCanvId,
+    canvasserName: primary.canvasserName,
+  });
+
+  if (existingCount + incomingItems.length > MAX_RECEIPTS_PER_PAYMENT_GROUP) {
+    throw new Error(
+      `Maksimal ${MAX_RECEIPTS_PER_PAYMENT_GROUP} bukti transfer per tagihan harian (saat ini sudah ada ${existingCount} bukti, tidak dapat menambah ${incomingItems.length} file lagi).`
+    );
+  }
+
+  let storage: 'neon' | 'local_file' = sql ? 'neon' : 'local_file';
+  for (const item of incomingItems) {
+    const itemSender =
+      (item.senderName ?? input.senderName ?? '').trim() ||
+      primary.senderName ||
+      primary.canvasserName;
+    const itemTransferDate =
+      (item.transferDate ?? input.transferDate ?? '').trim() || primary.date;
+    const itemNote = (item.catatan ?? input.catatan ?? '').trim();
+
+    const saved = await savePaymentUpload({
+      targetDate: primary.date,
+      spv: resolvedSpv,
+      canvasserId: resolvedCanvId,
+      canvasserName: primary.canvasserName,
+      senderName: itemSender,
+      transferDate: itemTransferDate,
+      catatan: itemNote,
+      resi: item.resi,
+      createdById: input.createdById ?? null,
+      createdByName: input.createdByName || 'User',
+    });
+    storage = saved.storage;
+  }
+
+  const refreshed = await getPaymentsByIds(uniqueIds);
+  const matchedUploads = (
+    await listPaymentUploads({
+      date: primary.date,
+      matchStatus: 'matched',
+    })
+  ).uploads;
 
   return {
-    records: updatedRecords,
-    storage: 'local_file',
+    records: attachReceiptsToPaymentRecords(refreshed, matchedUploads),
+    addedCount: incomingItems.length,
+    storage,
   };
 }
 

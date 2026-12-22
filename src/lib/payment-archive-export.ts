@@ -5,7 +5,7 @@ import {
   resolveAppOrigin,
 } from '@/lib/excel';
 import { buildZipBlob, type ZipEntryInput } from '@/lib/zip-builder';
-import type { PaymentRecord } from '@/types/stock';
+import type { PaymentReceiptItem, PaymentRecord } from '@/types/stock';
 
 export interface UniqueReceiptExportItem {
   resiKey: string;
@@ -129,9 +129,33 @@ function formatBytesHuman(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function extractRecordReceipts(rec: PaymentRecord): PaymentReceiptItem[] {
+  if (rec.receipts && rec.receipts.length > 0) {
+    return rec.receipts.filter((item) => Boolean(item.resiKey));
+  }
+  if (!rec.resiKey) return [];
+  return [
+    {
+      id: rec.id,
+      kode: rec.kode,
+      senderName: rec.senderName || '',
+      transferDate: rec.transferDate || null,
+      catatan: rec.catatan || '',
+      resiKey: rec.resiKey,
+      resiFilename: rec.resiFilename || 'resi',
+      resiMimeType: rec.resiMimeType || 'application/octet-stream',
+      resiSize: rec.resiSize ?? 0,
+      resiStorage: rec.resiStorage === 'local' ? 'local' : 's3',
+      createdByName: rec.createdByName || 'Admin',
+      createdAt: rec.createdAt,
+      updatedAt: rec.updatedAt,
+    },
+  ];
+}
+
 /**
  * Menganalisis daftar payment dan melakukan deduplikasi berdasarkan `resiKey`
- * (karena 1 file bukti transfer dapat dipakai bersama oleh beberapa baris produk).
+ * (mendukung multi-bukti transfer per tagihan sekaligus tetap hemat ruang jika 1 bukti dipakai beberapa baris produk).
  */
 export function preparePaymentArchivePlan(
   records: PaymentRecord[]
@@ -141,51 +165,56 @@ export function preparePaymentArchivePlan(
   let recordsWithReceipt = 0;
 
   for (const rec of records) {
-    if (!rec.resiKey) continue;
+    const receiptList = extractRecordReceipts(rec);
+    if (receiptList.length === 0) continue;
     recordsWithReceipt++;
-
-    if (byResiKey.has(rec.resiKey)) {
-      continue;
-    }
 
     const spvFolder = sanitizeSegment(rec.spv, 'Tanpa_SPV', 34);
     const dateFolder = /^\d{4}-\d{2}-\d{2}/.test(rec.date)
       ? rec.date.slice(0, 10)
       : 'Tanpa_Tanggal';
-    const fallbackBase = sanitizeSegment(
-      `${rec.canvasserName || 'Canvasser'}_${rec.kode || 'PAY'}`,
-      'bukti',
-      48
-    );
-    const safeFileName = sanitizeFilenameForArchive(
-      rec.resiFilename,
-      rec.resiKey,
-      rec.resiMimeType,
-      fallbackBase
-    );
 
-    const extMatch = safeFileName.match(/(\.[a-zA-Z0-9]{2,5})$/);
-    const ext = extMatch ? extMatch[1] : '';
-    const stem = ext ? safeFileName.slice(0, -ext.length) : safeFileName;
+    for (let i = 0; i < receiptList.length; i++) {
+      const receipt = receiptList[i];
+      if (!receipt.resiKey || byResiKey.has(receipt.resiKey)) {
+        continue;
+      }
 
-    let candidatePath = `bukti-payment/${spvFolder}/${dateFolder}/${safeFileName}`;
-    let dupIndex = 2;
-    while (usedArchivePaths.has(candidatePath.toLowerCase())) {
-      candidatePath = `bukti-payment/${spvFolder}/${dateFolder}/${stem}-${dupIndex}${ext}`;
-      dupIndex++;
+      const fallbackBase = sanitizeSegment(
+        `${rec.canvasserName || 'Canvasser'}_${receipt.kode || rec.kode || 'PAY'}`,
+        'bukti',
+        48
+      );
+      const safeFileName = sanitizeFilenameForArchive(
+        receipt.resiFilename,
+        receipt.resiKey,
+        receipt.resiMimeType,
+        fallbackBase
+      );
+
+      const extMatch = safeFileName.match(/(\.[a-zA-Z0-9]{2,5})$/);
+      const ext = extMatch ? extMatch[1] : '';
+      const stem = ext ? safeFileName.slice(0, -ext.length) : safeFileName;
+
+      let candidatePath = `bukti-payment/${spvFolder}/${dateFolder}/${safeFileName}`;
+      let dupIndex = 2;
+      while (usedArchivePaths.has(candidatePath.toLowerCase())) {
+        candidatePath = `bukti-payment/${spvFolder}/${dateFolder}/${stem}-${dupIndex}${ext}`;
+        dupIndex++;
+      }
+      usedArchivePaths.add(candidatePath.toLowerCase());
+
+      byResiKey.set(receipt.resiKey, {
+        resiKey: receipt.resiKey,
+        paymentId: receipt.id,
+        displayFilename: receipt.resiFilename || safeFileName,
+        archivePath: candidatePath,
+        estimatedSize: receipt.resiSize ?? 0,
+        spv: rec.spv || '-',
+        date: rec.date || '-',
+        canvasserName: rec.canvasserName || '-',
+      });
     }
-    usedArchivePaths.add(candidatePath.toLowerCase());
-
-    byResiKey.set(rec.resiKey, {
-      resiKey: rec.resiKey,
-      paymentId: rec.id,
-      displayFilename: rec.resiFilename || safeFileName,
-      archivePath: candidatePath,
-      estimatedSize: rec.resiSize ?? 0,
-      spv: rec.spv || '-',
-      date: rec.date || '-',
-      canvasserName: rec.canvasserName || '-',
-    });
   }
 
   const items = Array.from(byResiKey.values());
@@ -253,6 +282,8 @@ function buildReadmeContent(params: {
     '',
     'CATATAN:',
     '- Struktur folder bukti di dalam "bukti-payment/" dikelompokkan per SPV / Tanggal.',
+    '- Transaksi dengan multi-bukti transfer (split transfer) seluruh filenya ikut dikemas di dalam ZIP',
+    '  dan masing-masing memiliki tautan klik-langsung pada sheet "Daftar Bukti" di file Excel.',
     '- Transaksi yang menggunakan 1 bukti transfer secara bersamaan (upload grup) cukup disimpan',
     '  1 file fisik agar ukuran arsip tetap hemat, dan seluruh baris terkait otomatis terhubung ke file tersebut.',
   ];
